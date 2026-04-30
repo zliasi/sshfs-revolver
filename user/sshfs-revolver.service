@@ -1,0 +1,21 @@
+[Unit]
+Description=sshfs-revolver mount (__REMOTE_USER__@__REMOTE_HOSTS__:__REMOTE_PATH__ at __MOUNTPOINT__)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment="REMOTE_USER=__REMOTE_USER__"
+Environment="REMOTE_HOSTS=__REMOTE_HOSTS__"
+Environment="REMOTE_PATH=__REMOTE_PATH__"
+Environment="MOUNTPOINT=__MOUNTPOINT__"
+Environment="IDENTITY_FILE=__IDENTITY_FILE__"
+Environment="SSH_PORT=__SSH_PORT__"
+Environment="SSHFS_OPTIONS=__SSHFS_OPTIONS__"
+Environment="PROBE_TIMEOUT=__PROBE_TIMEOUT__"
+ExecStart=__MOUNT_BIN__
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
