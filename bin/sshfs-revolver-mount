@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly DEFAULT_SSH_PORT=22
+readonly DEFAULT_PROBE_TIMEOUT=3
+readonly DEFAULT_SSHFS_OPTIONS="reconnect,ServerAliveInterval=15,ServerAliveCountMax=3"
+
+log() {
+  local level="$1"
+  shift
+  echo "sshfs-revolver-mount [${level}] $*" >&2
+}
+
+# require env vars
+validate_environment() {
+  local -a required=(REMOTE_USER REMOTE_HOSTS REMOTE_PATH MOUNTPOINT IDENTITY_FILE)
+  local missing=false
+
+  for var in "${required[@]}"; do
+    if [[ -z "${!var:-}" ]]; then
+      log error "Missing required environment variable: ${var}"
+      missing=true
+    fi
+  done
+
+  [[ "${missing}" == "false" ]] || return 1
+}
+
+validate_identity_file() {
+  local identity_path="$1"
+
+  [[ -r "${identity_path}" ]] || {
+    log error "Identity file not readable: ${identity_path}"
+    return 1
+  }
+}
+
+ensure_mountpoint_directory() {
+  local mountpoint="$1"
+
+  if [[ -d "${mountpoint}" ]]; then
+    return 0
+  fi
+
+  mkdir -p "${mountpoint}" || {
+    log error "Could not create mountpoint: ${mountpoint}"
+    return 1
+  }
+}
+
+# clear stale mount
+clear_stale_mount() {
+  local mountpoint="$1"
+
+  if mountpoint -q "${mountpoint}" 2>/dev/null; then
+    log info "Clearing stale mount at ${mountpoint}"
+    fusermount -uz "${mountpoint}" 2>/dev/null || true
+  fi
+}
+
+# tcp probe via /dev/tcp
+probe_host() {
+  local host="$1"
+  local port="$2"
+  local timeout_sec="$3"
+
+  timeout "${timeout_sec}" bash -c "</dev/tcp/${host}/${port}" 2>/dev/null
+}
+
+select_reachable_host() {
+  local hosts="$1"
+  local port="$2"
+  local timeout_sec="$3"
+  local -a host_array
+  read -ra host_array <<<"${hosts}"
+
+  for host in "${host_array[@]}"; do
+    log info "Probing ${host}:${port}"
+    if probe_host "${host}" "${port}" "${timeout_sec}"; then
+      log info "Selected ${host}"
+      echo "${host}"
+      return 0
+    fi
+  done
+
+  log error "No reachable host in: ${hosts}"
+  return 1
+}
+
+# exec sshfs in foreground
+exec_sshfs() {
+  local remote_user="$1"
+  local host="$2"
+  local remote_path="$3"
+  local mountpoint="$4"
+  local identity_file="$5"
+  local ssh_port="$6"
+  local sshfs_options="$7"
+
+  log info "Mounting ${remote_user}@${host}:${remote_path} at ${mountpoint}"
+
+  exec sshfs \
+    -f \
+    -p "${ssh_port}" \
+    -o "IdentityFile=${identity_file},${sshfs_options}" \
+    "${remote_user}@${host}:${remote_path}" \
+    "${mountpoint}"
+}
+
+main() {
+  validate_environment
+
+  local ssh_port="${SSH_PORT:-${DEFAULT_SSH_PORT}}"
+  local probe_timeout="${PROBE_TIMEOUT:-${DEFAULT_PROBE_TIMEOUT}}"
+  local sshfs_options="${SSHFS_OPTIONS:-${DEFAULT_SSHFS_OPTIONS}}"
+
+  validate_identity_file "${IDENTITY_FILE}"
+  ensure_mountpoint_directory "${MOUNTPOINT}"
+  clear_stale_mount "${MOUNTPOINT}"
+
+  command -v sshfs >/dev/null 2>&1 || {
+    log error "sshfs binary not found in PATH"
+    return 1
+  }
+
+  local selected_host
+  selected_host="$(select_reachable_host "${REMOTE_HOSTS}" "${ssh_port}" "${probe_timeout}")"
+
+  exec_sshfs \
+    "${REMOTE_USER}" "${selected_host}" "${REMOTE_PATH}" \
+    "${MOUNTPOINT}" "${IDENTITY_FILE}" "${ssh_port}" "${sshfs_options}"
+}
+
+main "$@"
