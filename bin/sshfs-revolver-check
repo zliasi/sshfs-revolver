@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+readonly TIMEOUT_SECONDS=5
+
+log() {
+  local level="$1"
+  shift
+  echo "sshfs-revolver-check [${level}] $*" >&2
+}
+
+# bounded stat
+is_mount_responsive() {
+  local mountpoint="$1"
+
+  timeout "${TIMEOUT_SECONDS}" stat "${mountpoint}" >/dev/null 2>&1
+}
+
+is_mounted() {
+  local mountpoint="$1"
+
+  mountpoint -q "${mountpoint}" 2>/dev/null
+}
+
+# exit 0 = unhealthy, exit 1 = healthy
+main() {
+  local mountpoint="${1:-}"
+
+  [[ -n "${mountpoint}" ]] || {
+    log error "Mountpoint argument required"
+    return 2
+  }
+
+  if ! is_mounted "${mountpoint}"; then
+    log info "Not mounted: ${mountpoint}"
+    return 0
+  fi
+
+  if ! is_mount_responsive "${mountpoint}"; then
+    log warn "Mount unresponsive: ${mountpoint}"
+    return 0
+  fi
+
+  return 1
+}
+
+main "$@"
