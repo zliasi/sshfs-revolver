@@ -1,4 +1,14 @@
 #!/usr/bin/env bash
+# Install/uninstall sshfs-revolver as a user-level systemd service.
+#
+# Renders the unit templates with the provided configuration, copies
+# scripts into the user's local bin, enables the unit and the health
+# check timer, and (optionally) enables systemd lingering so the mount
+# is brought up at boot without requiring an interactive login.
+#
+# Usage: ./install.sh [OPTIONS]
+# Run with --help for full usage information.
+
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -23,6 +33,16 @@ readonly DEFAULT_SSH_PORT="22"
 readonly DEFAULT_PROBE_TIMEOUT="3"
 readonly DEFAULT_SSHFS_OPTIONS="reconnect,ServerAliveInterval=15,ServerAliveCountMax=3"
 
+# Prints usage information.
+#
+# Arguments:
+#   None
+#
+# Returns:
+#   Usage text to stdout
+#
+# Exit codes:
+#   0 - Always succeeds
 print_usage() {
   cat <<'EOF'
 Usage: ./install.sh [OPTIONS]
@@ -57,13 +77,33 @@ Non-interactive example:
 EOF
 }
 
+# Writes a tagged log line to stderr.
+#
+# Arguments:
+#   $1 - level: Severity tag (info, warn, error)
+#   $@ - message: Remaining args concatenated as the log message
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - Always succeeds
 log() {
   local level="$1"
   shift
   echo "install [${level}] $*" >&2
 }
 
-# expand leading ~
+# Expands a leading ~ to $HOME in a path argument.
+#
+# Arguments:
+#   $1 - path: Path that may begin with ~
+#
+# Returns:
+#   Expanded path on stdout
+#
+# Exit codes:
+#   0 - Always succeeds
 expand_path() {
   local path="$1"
 
@@ -76,6 +116,18 @@ expand_path() {
   fi
 }
 
+# Validates that a string is non-empty.
+#
+# Arguments:
+#   $1 - field_name: Human-readable field label for error messages
+#   $2 - value: String to check
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - Value is non-empty
+#   1 - Value is empty
 validate_non_empty() {
   local field_name="$1"
   local value="$2"
@@ -86,6 +138,18 @@ validate_non_empty() {
   }
 }
 
+# Validates that a path is absolute.
+#
+# Arguments:
+#   $1 - field_name: Human-readable field label for error messages
+#   $2 - path: Path to check
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - Path is absolute
+#   1 - Path is not absolute
 validate_absolute_path() {
   local field_name="$1"
   local path="$2"
@@ -96,6 +160,17 @@ validate_absolute_path() {
   }
 }
 
+# Validates a TCP port number.
+#
+# Arguments:
+#   $1 - port: Port string to check
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - Port is in range 1-65535
+#   1 - Port is invalid
 validate_port() {
   local port="$1"
 
@@ -110,6 +185,18 @@ validate_port() {
   }
 }
 
+# Validates a positive integer (used for timeouts).
+#
+# Arguments:
+#   $1 - field_name: Human-readable field label for error messages
+#   $2 - value: Value to check
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - Value is a positive integer
+#   1 - Value is invalid
 validate_positive_integer() {
   local field_name="$1"
   local value="$2"
@@ -120,7 +207,18 @@ validate_positive_integer() {
   }
 }
 
-# reject quotes/dollar/backtick in host list
+# Validates the host list: non-empty, no shell metacharacters that would
+# break Environment= parsing or the wrapper's read -ra split.
+#
+# Arguments:
+#   $1 - hosts: Space-separated hostname list
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - Host list is acceptable
+#   1 - Host list is empty or contains forbidden characters
 validate_hosts() {
   local hosts="$1"
 
@@ -139,6 +237,17 @@ validate_hosts() {
   }
 }
 
+# Validates that the identity file exists and is a regular file.
+#
+# Arguments:
+#   $1 - path: Identity file path
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - File exists and is readable
+#   1 - File missing
 validate_identity_file() {
   local path="$1"
 
@@ -153,6 +262,17 @@ validate_identity_file() {
   }
 }
 
+# Resolves the absolute path to the sshfs binary.
+#
+# Arguments:
+#   None
+#
+# Returns:
+#   Absolute path to sshfs on stdout
+#
+# Exit codes:
+#   0 - sshfs found
+#   1 - sshfs not found in PATH
 resolve_sshfs_binary() {
   command -v sshfs >/dev/null 2>&1 || {
     log error "sshfs not found in PATH; install the sshfs package"
@@ -162,6 +282,17 @@ resolve_sshfs_binary() {
   command -v sshfs
 }
 
+# Prompts for a single string field, with optional default.
+#
+# Arguments:
+#   $1 - prompt: Prompt label shown to the user
+#   $2 - default_value: Default returned if the user enters nothing
+#
+# Returns:
+#   User input or default on stdout
+#
+# Exit codes:
+#   0 - Always succeeds
 prompt_with_default() {
   local prompt="$1"
   local default_value="$2"
@@ -176,7 +307,18 @@ prompt_with_default() {
   fi
 }
 
-# interactive prompts for all fields
+# Walks the user through every required field interactively.
+#
+# Arguments:
+#   None
+#
+# Returns:
+#   Sets globals: CFG_REMOTE_USER, CFG_REMOTE_HOSTS, CFG_REMOTE_PATH,
+#   CFG_MOUNTPOINT, CFG_IDENTITY_FILE, CFG_SSH_PORT, CFG_SSHFS_OPTIONS,
+#   CFG_PROBE_TIMEOUT
+#
+# Exit codes:
+#   0 - Always succeeds
 prompt_all_fields() {
   CFG_REMOTE_USER="$(prompt_with_default "SSH username on remote host" "")"
   CFG_REMOTE_HOSTS="$(prompt_with_default "Remote hosts (space-separated, failover order)" "")"
@@ -188,11 +330,32 @@ prompt_all_fields() {
   CFG_PROBE_TIMEOUT="$(prompt_with_default "Probe timeout (seconds)" "${DEFAULT_PROBE_TIMEOUT}")"
 }
 
+# Normalises tilde-prefixed paths in the resolved configuration.
+#
+# Arguments:
+#   None (operates on globals)
+#
+# Returns:
+#   Updates CFG_MOUNTPOINT and CFG_IDENTITY_FILE in place
+#
+# Exit codes:
+#   0 - Always succeeds
 expand_config_paths() {
   CFG_MOUNTPOINT="$(expand_path "${CFG_MOUNTPOINT}")"
   CFG_IDENTITY_FILE="$(expand_path "${CFG_IDENTITY_FILE}")"
 }
 
+# Runs all validators against the resolved configuration globals.
+#
+# Arguments:
+#   None (reads CFG_* globals)
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - All values valid
+#   1 - At least one value invalid
 validate_configuration() {
   validate_non_empty "remote user" "${CFG_REMOTE_USER}"
   validate_hosts "${CFG_REMOTE_HOSTS}"
@@ -208,7 +371,19 @@ validate_configuration() {
   validate_positive_integer "probe timeout" "${CFG_PROBE_TIMEOUT}"
 }
 
-# substitute placeholders in unit template
+# Renders a template file with all placeholder substitutions.
+#
+# Arguments:
+#   $1 - template_path: Path to the template
+#   $2 - mount_bin: Absolute path to installed sshfs-revolver-mount
+#   $3 - check_bin: Absolute path to installed sshfs-revolver-check
+#
+# Returns:
+#   Rendered content on stdout
+#
+# Exit codes:
+#   0 - Success
+#   1 - Template missing
 render_template() {
   local template_path="$1"
   local mount_bin="$2"
@@ -235,6 +410,17 @@ render_template() {
   echo "${content}"
 }
 
+# Warns the user if any unit or script files already exist at the install
+# destinations (they will be overwritten).
+#
+# Arguments:
+#   None
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - Always succeeds
 detect_existing_install() {
   local found=false
 
@@ -251,6 +437,16 @@ detect_existing_install() {
   fi
 }
 
+# Copies wrapper scripts to the user bin directory and marks executable.
+#
+# Arguments:
+#   None
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - Success
 install_scripts() {
   mkdir -p "${USER_BIN_DIR}"
   log info "Installing scripts to ${USER_BIN_DIR}"
@@ -261,6 +457,17 @@ install_scripts() {
   done
 }
 
+# Renders and installs all unit files into the user systemd directory.
+#
+# Arguments:
+#   $1 - mount_bin: Absolute path to installed sshfs-revolver-mount
+#   $2 - check_bin: Absolute path to installed sshfs-revolver-check
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - Success
 install_units() {
   local mount_bin="$1"
   local check_bin="$2"
@@ -276,7 +483,17 @@ install_units() {
   done
 }
 
-# requires sudo
+# Enables systemd lingering for the current user via sudo.
+#
+# Arguments:
+#   None
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - Lingering enabled
+#   1 - sudo or loginctl failed
 enable_lingering() {
   log info "Enabling systemd lingering for ${USER} (sudo required)"
   sudo loginctl enable-linger "${USER}" || {
@@ -285,6 +502,16 @@ enable_lingering() {
   }
 }
 
+# Reloads the user systemd daemon and enables/starts the units.
+#
+# Arguments:
+#   None
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - Services started
 start_services() {
   systemctl --user daemon-reload
   systemctl --user enable --now \
@@ -293,6 +520,17 @@ start_services() {
   log info "View logs with: journalctl --user-unit sshfs-revolver -f"
 }
 
+# Stops, disables, and removes installed unit files and bin scripts.
+# Lingering is left enabled (other services may rely on it).
+#
+# Arguments:
+#   None
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - Success
 uninstall() {
   log info "Uninstalling sshfs-revolver"
 
@@ -315,6 +553,17 @@ uninstall() {
   log info "Uninstall complete; lingering left as-is"
 }
 
+# Prints rendered unit files to stdout for review without installing.
+#
+# Arguments:
+#   $1 - mount_bin: Absolute path placeholder for sshfs-revolver-mount
+#   $2 - check_bin: Absolute path placeholder for sshfs-revolver-check
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - Success
 run_dry_run() {
   local mount_bin="$1"
   local check_bin="$2"
@@ -328,6 +577,19 @@ run_dry_run() {
   done
 }
 
+# Parses command-line arguments into the ARG_* globals.
+#
+# Arguments:
+#   $@ - Command-line arguments
+#
+# Returns:
+#   Sets globals: ARG_REMOTE_USER, ARG_REMOTE_HOSTS, ARG_REMOTE_PATH,
+#   ARG_MOUNTPOINT, ARG_IDENTITY_FILE, ARG_SSH_PORT, ARG_SSHFS_OPTIONS,
+#   ARG_PROBE_TIMEOUT, ARG_NO_LINGER, ARG_UNINSTALL, ARG_DRY_RUN, ARG_HELP
+#
+# Exit codes:
+#   0 - Success
+#   1 - Invalid argument
 parse_args() {
   ARG_REMOTE_USER=""
   ARG_REMOTE_HOSTS=""
@@ -365,6 +627,18 @@ parse_args() {
   done
 }
 
+# Reports whether any non-default flag was supplied (used to decide
+# between interactive and non-interactive flow).
+#
+# Arguments:
+#   None (reads ARG_* globals)
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - At least one flag was supplied
+#   1 - No flags supplied
 has_any_flag() {
   [[ -n "${ARG_REMOTE_USER}" ]] && return 0
   [[ -n "${ARG_REMOTE_HOSTS}" ]] && return 0
@@ -379,6 +653,17 @@ has_any_flag() {
   return 1
 }
 
+# Copies parsed flags into the CFG_* globals, applying defaults where
+# the flag was not supplied.
+#
+# Arguments:
+#   None (reads ARG_*, writes CFG_*)
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - Always succeeds
 configure_from_flags() {
   CFG_REMOTE_USER="${ARG_REMOTE_USER}"
   CFG_REMOTE_HOSTS="${ARG_REMOTE_HOSTS}"
@@ -390,6 +675,16 @@ configure_from_flags() {
   CFG_PROBE_TIMEOUT="${ARG_PROBE_TIMEOUT:-${DEFAULT_PROBE_TIMEOUT}}"
 }
 
+# Performs the install (interactive or non-interactive shared path).
+#
+# Arguments:
+#   None (reads CFG_* and ARG_NO_LINGER)
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - Success
 run_install() {
   expand_config_paths
   validate_configuration
@@ -420,6 +715,17 @@ run_install() {
   log info "sshfs-revolver installed"
 }
 
+# Main entry point.
+#
+# Arguments:
+#   $@ - Command-line arguments
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - Success
+#   1 - Failure
 main() {
   parse_args "$@"
 
