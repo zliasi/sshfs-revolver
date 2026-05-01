@@ -1,7 +1,6 @@
 # sshfs-revolver
 
-Multi-host failover for sshfs mounts: rotate through a list of candidate hosts
-like the chambers of a revolver, picking the first one that responds.
+Multi-host failover for sshfs mounts: rotate through a list of candidate hosts, picking the first one that responds.
 
 `sshfs-revolver` manages an [`sshfs`](https://github.com/libfuse/sshfs) mount
 via systemd, handling startup, host probing, automatic failover when the
@@ -11,7 +10,7 @@ the same remote filesystem and any one of them may be down at any time.
 
 A long-running unit keeps `sshfs -f` alive against the currently selected
 host. A separate timer probes the mount every 30 seconds with a bounded
-`stat` call; if the mount is unresponsive, the unit is restarted and the
+`stat` call. If the mount is unresponsive, the unit is restarted and the
 wrapper script picks a different host on the way back up.
 
 ## Installation
@@ -38,11 +37,11 @@ $ ./install.sh
 
 ```
 $ ./install.sh \
-    --remote-user alice \
+    --remote-user dennis \
     --remote-hosts "front01.example.org front02.example.org front03.example.org" \
-    --remote-path /home/alice \
-    --mountpoint /home/alice/remote \
-    --identity-file /home/alice/.ssh/id_ed25519
+    --remote-path /home/dennis \
+    --mountpoint /home/dennis/remote \
+    --identity-file /home/dennis/.ssh/id_ed25519
 ```
 
 Flags:
@@ -74,11 +73,11 @@ Print the rendered unit files to stdout instead of installing:
 
 ```
 $ ./install.sh \
-    --remote-user alice \
+    --remote-user dennis \
     --remote-hosts "front01 front02" \
-    --remote-path /home/alice \
-    --mountpoint /home/alice/remote \
-    --identity-file /home/alice/.ssh/id_ed25519 \
+    --remote-path /home/dennis \
+    --mountpoint /home/dennis/remote \
+    --identity-file /home/dennis/.ssh/id_ed25519 \
     --dry-run
 ```
 
@@ -105,7 +104,7 @@ Two systemd user units, plus one timer:
 - `sshfs-revolver-reconnect.timer` fires every 30 seconds.
 - `sshfs-revolver-reconnect.service` is a oneshot whose `ExecCondition`
   runs `sshfs-revolver-check`. The check returns success only when the
-  mount is *unhealthy* (not mounted, or `stat` does not return within five
+  mount is unhealthy (not mounted, or `stat` does not return within five
   seconds). On unhealthy, `ExecStart` runs
   `systemctl --user restart sshfs-revolver.service`, which causes the
   wrapper to lazy-unmount and re-probe the host list.
@@ -115,7 +114,7 @@ absorbed by the sshfs `reconnect` option without service restart, while a
 permanently unreachable host triggers a host swap within roughly one timer
 period.
 
-## Directory structure
+## Structure
 
 - `bin/` -- wrapper scripts (`sshfs-revolver-mount`, `sshfs-revolver-check`)
 - `user/` -- systemd user unit templates with placeholders that the
