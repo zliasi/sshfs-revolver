@@ -1,17 +1,67 @@
 #!/usr/bin/env bash
+# sshfs-revolver-mount: foreground sshfs to first reachable host.
+#
+# Reads configuration from environment variables (set by the systemd unit),
+# probes each host in REMOTE_HOSTS in order, and execs sshfs in foreground
+# mode against the first one that accepts a TCP connection on SSH_PORT.
+#
+# When the underlying sshfs process exits (host went down, network blip,
+# or external restart), this script also exits, and systemd restarts it,
+# which re-runs the probe and may pick a different host.
+#
+# Required environment variables:
+#   REMOTE_USER     SSH username on the remote host
+#   REMOTE_HOSTS    Space-separated list of candidate hostnames
+#   REMOTE_PATH     Absolute path on the remote host to mount
+#   MOUNTPOINT      Absolute local directory to mount onto
+#   IDENTITY_FILE   Absolute path to the SSH private key
+#
+# Optional environment variables:
+#   SSH_PORT        SSH port (default: 22)
+#   SSHFS_OPTIONS   Comma-separated sshfs -o options (default: see below)
+#   PROBE_TIMEOUT   TCP probe timeout in seconds (default: 3)
+#
+# Usage:
+#   sshfs-revolver-mount
+#
+# Exit codes:
+#   0   sshfs exited cleanly
+#   1   configuration error or no reachable host
+
 set -euo pipefail
 
 readonly DEFAULT_SSH_PORT=22
 readonly DEFAULT_PROBE_TIMEOUT=3
 readonly DEFAULT_SSHFS_OPTIONS="reconnect,ServerAliveInterval=15,ServerAliveCountMax=3"
 
+# Writes a tagged log line to stderr.
+#
+# Arguments:
+#   $1 - level: Severity tag (info, warn, error)
+#   $@ - message: Remaining args concatenated as the log message
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - Always succeeds
 log() {
   local level="$1"
   shift
   echo "sshfs-revolver-mount [${level}] $*" >&2
 }
 
-# require env vars
+# Validates that all required environment variables are set and non-empty.
+#
+# Arguments:
+#   None (reads global environment)
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - All required variables present
+#   1 - One or more required variables missing
 validate_environment() {
   local -a required=(REMOTE_USER REMOTE_HOSTS REMOTE_PATH MOUNTPOINT IDENTITY_FILE)
   local missing=false
@@ -26,6 +76,17 @@ validate_environment() {
   [[ "${missing}" == "false" ]] || return 1
 }
 
+# Validates that the identity file exists and is readable.
+#
+# Arguments:
+#   $1 - identity_path: Absolute path to the SSH private key
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - File exists and is readable
+#   1 - File missing or unreadable
 validate_identity_file() {
   local identity_path="$1"
 
@@ -35,6 +96,17 @@ validate_identity_file() {
   }
 }
 
+# Ensures the mountpoint directory exists, creating it if necessary.
+#
+# Arguments:
+#   $1 - mountpoint: Absolute path to the local mount directory
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - Directory exists or was created
+#   1 - Could not create directory
 ensure_mountpoint_directory() {
   local mountpoint="$1"
 
@@ -48,7 +120,18 @@ ensure_mountpoint_directory() {
   }
 }
 
-# clear stale mount
+# Lazy-unmounts the mountpoint to clear any stale or hung FUSE mount.
+# Silent if no mount is present; errors are tolerated because a prior
+# crash may leave the kernel in a transitional state.
+#
+# Arguments:
+#   $1 - mountpoint: Absolute path to the local mount directory
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - Always succeeds
 clear_stale_mount() {
   local mountpoint="$1"
 
@@ -58,7 +141,19 @@ clear_stale_mount() {
   fi
 }
 
-# tcp probe via /dev/tcp
+# Probes a single host:port using bash's built-in /dev/tcp under timeout.
+#
+# Arguments:
+#   $1 - host: Hostname or IP
+#   $2 - port: TCP port number
+#   $3 - timeout_sec: Probe timeout in seconds
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - Connection succeeded within timeout
+#   1 - Connection failed or timed out
 probe_host() {
   local host="$1"
   local port="$2"
@@ -67,6 +162,20 @@ probe_host() {
   timeout "${timeout_sec}" bash -c "</dev/tcp/${host}/${port}" 2>/dev/null
 }
 
+# Iterates the host list and returns the first one that responds to a
+# TCP probe on the given port.
+#
+# Arguments:
+#   $1 - hosts: Space-separated list of hostnames
+#   $2 - port: TCP port number
+#   $3 - timeout_sec: Per-host probe timeout in seconds
+#
+# Returns:
+#   First reachable hostname on stdout
+#
+# Exit codes:
+#   0 - A reachable host was found
+#   1 - No host responded
 select_reachable_host() {
   local hosts="$1"
   local port="$2"
@@ -87,7 +196,22 @@ select_reachable_host() {
   return 1
 }
 
-# exec sshfs in foreground
+# Replaces the current process with sshfs running in foreground mode.
+#
+# Arguments:
+#   $1 - remote_user: SSH username
+#   $2 - host: Reachable hostname
+#   $3 - remote_path: Absolute remote path
+#   $4 - mountpoint: Absolute local directory
+#   $5 - identity_file: SSH private key path
+#   $6 - ssh_port: SSH port number
+#   $7 - sshfs_options: Comma-separated -o options
+#
+# Returns:
+#   Does not return on success (exec replaces this process)
+#
+# Exit codes:
+#   1 - exec failed
 exec_sshfs() {
   local remote_user="$1"
   local host="$2"
@@ -107,6 +231,17 @@ exec_sshfs() {
     "${mountpoint}"
 }
 
+# Main entry point.
+#
+# Arguments:
+#   None
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - sshfs exited cleanly
+#   1 - Configuration or probe failure
 main() {
   validate_environment
 

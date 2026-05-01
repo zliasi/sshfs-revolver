@@ -1,28 +1,93 @@
 #!/usr/bin/env bash
+# sshfs-revolver-check: mount health probe for systemd ExecCondition.
+#
+# Returns success (exit 0) when the mountpoint is unhealthy and the parent
+# service should be restarted. Returns failure (exit 1) when the mount is
+# healthy and no action is needed. This polarity is deliberate: it matches
+# systemd's ExecCondition semantics where exit 0 means "continue, run
+# ExecStart" and exit 1-254 means "skip, no error".
+#
+# Unhealthy is defined as either:
+#   - Path is not a mountpoint at all
+#   - Path is a mountpoint but stat() does not return within TIMEOUT_SECONDS
+#     (typical of an sshfs connection whose far end has gone away without
+#     closing the TCP session cleanly)
+#
+# Usage:
+#   sshfs-revolver-check MOUNTPOINT
+#
+# Exit codes:
+#   0 - Mount is unhealthy (caller should restart)
+#   1 - Mount is healthy
+#   2 - Invalid arguments
+
 set -uo pipefail
 
 readonly TIMEOUT_SECONDS=5
 
+# Writes a tagged log line to stderr.
+#
+# Arguments:
+#   $1 - level: Severity tag (info, warn, error)
+#   $@ - message: Remaining args concatenated as the log message
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - Always succeeds
 log() {
   local level="$1"
   shift
   echo "sshfs-revolver-check [${level}] $*" >&2
 }
 
-# bounded stat
+# Reports whether the given path is responsive within TIMEOUT_SECONDS.
+#
+# Arguments:
+#   $1 - mountpoint: Absolute path to test
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - stat completed within timeout
+#   1 - stat hung or failed
 is_mount_responsive() {
   local mountpoint="$1"
 
   timeout "${TIMEOUT_SECONDS}" stat "${mountpoint}" >/dev/null 2>&1
 }
 
+# Reports whether the given path is currently a mountpoint.
+#
+# Arguments:
+#   $1 - mountpoint: Absolute path to test
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - Path is a mountpoint
+#   1 - Path is not a mountpoint or check failed
 is_mounted() {
   local mountpoint="$1"
 
   mountpoint -q "${mountpoint}" 2>/dev/null
 }
 
-# exit 0 = unhealthy, exit 1 = healthy
+# Main entry point.
+#
+# Arguments:
+#   $1 - mountpoint: Absolute path to test
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - Mount is unhealthy
+#   1 - Mount is healthy
+#   2 - Missing or invalid argument
 main() {
   local mountpoint="${1:-}"
 
