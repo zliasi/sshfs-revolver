@@ -1,3 +1,10 @@
+# sshfs-revolver: long-running sshfs mount against the first reachable host.
+# The wrapper script in ExecStart probes each host in REMOTE_HOSTS, execs
+# sshfs in foreground mode against the first responder, and exits when sshfs
+# exits. Restart=always brings the unit back, which re-runs the probe and may
+# select a different host. Configuration is supplied via Environment= lines
+# rendered at install time by the installer.
+
 [Unit]
 Description=sshfs-revolver mount (__REMOTE_USER__@__REMOTE_HOSTS__:__REMOTE_PATH__ at __MOUNTPOINT__)
 After=network-online.target

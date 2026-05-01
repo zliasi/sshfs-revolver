@@ -1,0 +1,16 @@
+# Drives the health probe every 30 seconds. OnStartupSec gives the mount
+# unit a short head start before the first check; AccuracySec=1s narrows the
+# default firing window so a swap happens within roughly one timer period of
+# detection.
+
+[Unit]
+Description=sshfs-revolver Health Check Timer
+After=sshfs-revolver.service
+
+[Timer]
+OnStartupSec=10s
+OnUnitActiveSec=30s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
