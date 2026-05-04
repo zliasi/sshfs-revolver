@@ -69,11 +69,11 @@ Interactive mode (no flags):
 
 Non-interactive example:
   ./install.sh \
-    --remote-user alice \
+    --remote-user dennis \
     --remote-hosts "front01.example.org front02.example.org" \
-    --remote-path /home/alice \
-    --mountpoint /home/alice/remote \
-    --identity-file /home/alice/.ssh/id_ed25519
+    --remote-path /home/dennis \
+    --mountpoint /home/dennis/remote \
+    --identity-file /home/dennis/.ssh/id_ed25519
 EOF
 }
 
