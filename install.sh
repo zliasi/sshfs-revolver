@@ -31,7 +31,7 @@ readonly BIN_FILES=(
 
 readonly DEFAULT_SSH_PORT="22"
 readonly DEFAULT_PROBE_TIMEOUT="3"
-readonly DEFAULT_SSHFS_OPTIONS="reconnect,ServerAliveInterval=15,ServerAliveCountMax=3"
+readonly DEFAULT_SSHFS_OPTIONS="reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,ConnectTimeout=10,StrictHostKeyChecking=accept-new"
 
 # Prints usage information.
 #
@@ -57,15 +57,20 @@ Options:
   --identity-file PATH    Absolute path to the SSH private key
   --ssh-port PORT         SSH port (default: 22)
   --sshfs-options OPTS    Comma-separated sshfs -o options
-                          (default: reconnect,ServerAliveInterval=15,ServerAliveCountMax=3)
-  --probe-timeout SECS    TCP probe timeout in seconds (default: 3)
+                          (default: reconnect,ServerAliveInterval=15,
+                          ServerAliveCountMax=3,ConnectTimeout=10,
+                          StrictHostKeyChecking=accept-new)
+  --probe-timeout SECS    ssh probe ConnectTimeout in seconds (default: 3)
   --no-linger             Do not enable systemd lingering (boot persistence skipped)
   --uninstall             Stop, disable, and remove the installed services
   --dry-run               Print rendered unit files instead of installing
   --help                  Show this help message
 
-Interactive mode (no flags):
+Interactive mode (no configuration flags):
   ./install.sh
+
+--no-linger and --dry-run modify the flow without supplying configuration,
+so either may be combined with interactive prompting.
 
 Non-interactive example:
   ./install.sh \
@@ -107,6 +112,8 @@ log() {
 expand_path() {
   local path="$1"
 
+  # shellcheck disable=SC2088  # literal ~ prefix match is intended; the
+  # expansion is performed explicitly with ${HOME} below
   if [[ "${path}" == "~" ]]; then
     echo "${HOME}"
   elif [[ "${path}" == "~/"* ]]; then
@@ -207,8 +214,11 @@ validate_positive_integer() {
   }
 }
 
-# Validates the host list: non-empty, no shell metacharacters that would
-# break Environment= parsing or the wrapper's read -ra split.
+# Validates the host list: non-empty and restricted to hostname
+# characters (letters, digits, dot, hyphen) separated by spaces. A
+# whitelist, rather than blocking known-bad metacharacters, keeps the
+# values safe in Environment= lines, unit descriptions, and the
+# wrapper's read -ra split.
 #
 # Arguments:
 #   $1 - hosts: Space-separated hostname list
@@ -224,10 +234,10 @@ validate_hosts() {
 
   validate_non_empty "remote hosts" "${hosts}"
 
-  if [[ "${hosts}" == *[\"\'\$\`\\]* ]]; then
-    log error "Remote hosts must not contain quotes, dollar, backtick, or backslash"
+  [[ "${hosts}" =~ ^[A-Za-z0-9.\ -]+$ ]] || {
+    log error "Remote hosts may only contain letters, digits, dots, hyphens, and spaces"
     return 1
-  fi
+  }
 
   local -a host_array
   read -ra host_array <<<"${hosts}"
@@ -280,6 +290,27 @@ resolve_sshfs_binary() {
   }
 
   command -v sshfs
+}
+
+# Resolves the absolute path to the systemctl binary (its location
+# varies across distributions, e.g. /usr/bin vs /bin).
+#
+# Arguments:
+#   None
+#
+# Returns:
+#   Absolute path to systemctl on stdout
+#
+# Exit codes:
+#   0 - systemctl found
+#   1 - systemctl not found in PATH
+resolve_systemctl_binary() {
+  command -v systemctl >/dev/null 2>&1 || {
+    log error "systemctl not found in PATH; systemd is required"
+    return 1
+  }
+
+  command -v systemctl
 }
 
 # Prompts for a single string field, with optional default.
@@ -371,12 +402,15 @@ validate_configuration() {
   validate_positive_integer "probe timeout" "${CFG_PROBE_TIMEOUT}"
 }
 
-# Renders a template file with all placeholder substitutions.
+# Renders a template file with all placeholder substitutions. Literal %
+# in substituted values is escaped as %% so systemd does not interpret
+# it as a unit specifier.
 #
 # Arguments:
 #   $1 - template_path: Path to the template
 #   $2 - mount_bin: Absolute path to installed sshfs-revolver-mount
 #   $3 - check_bin: Absolute path to installed sshfs-revolver-check
+#   $4 - systemctl_bin: Absolute path to systemctl
 #
 # Returns:
 #   Rendered content on stdout
@@ -388,24 +422,33 @@ render_template() {
   local template_path="$1"
   local mount_bin="$2"
   local check_bin="$3"
+  local systemctl_bin="$4"
 
   [[ -f "${template_path}" ]] || {
     log error "Template not found: ${template_path}"
     return 1
   }
 
-  local content
+  local -A substitutions=(
+    [__MOUNT_BIN__]="${mount_bin}"
+    [__CHECK_BIN__]="${check_bin}"
+    [__SYSTEMCTL_BIN__]="${systemctl_bin}"
+    [__REMOTE_USER__]="${CFG_REMOTE_USER}"
+    [__REMOTE_HOSTS__]="${CFG_REMOTE_HOSTS}"
+    [__REMOTE_PATH__]="${CFG_REMOTE_PATH}"
+    [__MOUNTPOINT__]="${CFG_MOUNTPOINT}"
+    [__IDENTITY_FILE__]="${CFG_IDENTITY_FILE}"
+    [__SSH_PORT__]="${CFG_SSH_PORT}"
+    [__SSHFS_OPTIONS__]="${CFG_SSHFS_OPTIONS}"
+    [__PROBE_TIMEOUT__]="${CFG_PROBE_TIMEOUT}"
+  )
+
+  local content value
   content="$(<"${template_path}")"
-  content="${content//__MOUNT_BIN__/${mount_bin}}"
-  content="${content//__CHECK_BIN__/${check_bin}}"
-  content="${content//__REMOTE_USER__/${CFG_REMOTE_USER}}"
-  content="${content//__REMOTE_HOSTS__/${CFG_REMOTE_HOSTS}}"
-  content="${content//__REMOTE_PATH__/${CFG_REMOTE_PATH}}"
-  content="${content//__MOUNTPOINT__/${CFG_MOUNTPOINT}}"
-  content="${content//__IDENTITY_FILE__/${CFG_IDENTITY_FILE}}"
-  content="${content//__SSH_PORT__/${CFG_SSH_PORT}}"
-  content="${content//__SSHFS_OPTIONS__/${CFG_SSHFS_OPTIONS}}"
-  content="${content//__PROBE_TIMEOUT__/${CFG_PROBE_TIMEOUT}}"
+  for placeholder in "${!substitutions[@]}"; do
+    value="${substitutions[${placeholder}]//%/%%}"
+    content="${content//${placeholder}/${value}}"
+  done
 
   echo "${content}"
 }
@@ -462,6 +505,7 @@ install_scripts() {
 # Arguments:
 #   $1 - mount_bin: Absolute path to installed sshfs-revolver-mount
 #   $2 - check_bin: Absolute path to installed sshfs-revolver-check
+#   $3 - systemctl_bin: Absolute path to systemctl
 #
 # Returns:
 #   Nothing
@@ -471,6 +515,7 @@ install_scripts() {
 install_units() {
   local mount_bin="$1"
   local check_bin="$2"
+  local systemctl_bin="$3"
 
   mkdir -p "${USER_UNIT_DIR}"
   log info "Installing units to ${USER_UNIT_DIR}"
@@ -478,7 +523,7 @@ install_units() {
   for unit_file in "${UNIT_FILES[@]}"; do
     render_template \
       "${TEMPLATE_DIR}/${unit_file}" \
-      "${mount_bin}" "${check_bin}" |
+      "${mount_bin}" "${check_bin}" "${systemctl_bin}" |
       install -m 644 /dev/stdin "${USER_UNIT_DIR}/${unit_file}"
   done
 }
@@ -558,6 +603,7 @@ uninstall() {
 # Arguments:
 #   $1 - mount_bin: Absolute path placeholder for sshfs-revolver-mount
 #   $2 - check_bin: Absolute path placeholder for sshfs-revolver-check
+#   $3 - systemctl_bin: Absolute path to systemctl
 #
 # Returns:
 #   Nothing
@@ -567,14 +613,37 @@ uninstall() {
 run_dry_run() {
   local mount_bin="$1"
   local check_bin="$2"
+  local systemctl_bin="$3"
 
   for unit_file in "${UNIT_FILES[@]}"; do
     echo "--- ${unit_file} ---"
     render_template \
       "${TEMPLATE_DIR}/${unit_file}" \
-      "${mount_bin}" "${check_bin}"
+      "${mount_bin}" "${check_bin}" "${systemctl_bin}"
     echo ""
   done
+}
+
+# Validates that a value-taking option received a non-empty value.
+#
+# Arguments:
+#   $1 - option: Option name (for the error message)
+#   $2 - value: Value that followed the option, possibly empty
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - Value present
+#   1 - Value missing
+require_option_value() {
+  local option="$1"
+  local value="$2"
+
+  [[ -n "${value}" ]] || {
+    log error "Missing value for ${option}"
+    return 1
+  }
 }
 
 # Parses command-line arguments into the ARG_* globals.
@@ -606,18 +675,60 @@ parse_args() {
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --remote-user)    ARG_REMOTE_USER="$2";    shift 2 ;;
-      --remote-hosts)   ARG_REMOTE_HOSTS="$2";   shift 2 ;;
-      --remote-path)    ARG_REMOTE_PATH="$2";    shift 2 ;;
-      --mountpoint)     ARG_MOUNTPOINT="$2";     shift 2 ;;
-      --identity-file)  ARG_IDENTITY_FILE="$2";  shift 2 ;;
-      --ssh-port)       ARG_SSH_PORT="$2";       shift 2 ;;
-      --sshfs-options)  ARG_SSHFS_OPTIONS="$2";  shift 2 ;;
-      --probe-timeout)  ARG_PROBE_TIMEOUT="$2";  shift 2 ;;
-      --no-linger)      ARG_NO_LINGER=true;      shift   ;;
-      --uninstall)      ARG_UNINSTALL=true;      shift   ;;
-      --dry-run)        ARG_DRY_RUN=true;        shift   ;;
-      --help)           ARG_HELP=true;           shift   ;;
+      # First pass (;;& falls through): every value-taking option must
+      # have a non-empty value before the per-option assignment below.
+      --remote-user | --remote-hosts | --remote-path | --mountpoint | \
+        --identity-file | --ssh-port | --sshfs-options | --probe-timeout)
+        require_option_value "$1" "${2:-}" || return 1
+        ;;&
+      --remote-user)
+        ARG_REMOTE_USER="$2"
+        shift 2
+        ;;
+      --remote-hosts)
+        ARG_REMOTE_HOSTS="$2"
+        shift 2
+        ;;
+      --remote-path)
+        ARG_REMOTE_PATH="$2"
+        shift 2
+        ;;
+      --mountpoint)
+        ARG_MOUNTPOINT="$2"
+        shift 2
+        ;;
+      --identity-file)
+        ARG_IDENTITY_FILE="$2"
+        shift 2
+        ;;
+      --ssh-port)
+        ARG_SSH_PORT="$2"
+        shift 2
+        ;;
+      --sshfs-options)
+        ARG_SSHFS_OPTIONS="$2"
+        shift 2
+        ;;
+      --probe-timeout)
+        ARG_PROBE_TIMEOUT="$2"
+        shift 2
+        ;;
+      --no-linger)
+        ARG_NO_LINGER=true
+        shift
+        ;;
+      --uninstall)
+        ARG_UNINSTALL=true
+        shift
+        ;;
+      --dry-run)
+        ARG_DRY_RUN=true
+        shift
+        ;;
+      --help)
+        ARG_HELP=true
+        shift
+        ;;
       *)
         log error "Unknown option: $1"
         print_usage >&2
@@ -627,8 +738,10 @@ parse_args() {
   done
 }
 
-# Reports whether any non-default flag was supplied (used to decide
-# between interactive and non-interactive flow).
+# Reports whether any configuration flag was supplied (used to decide
+# between interactive and non-interactive flow). Mode flags such as
+# --no-linger and --dry-run do not count: they carry no configuration,
+# so on their own the installer still prompts for the required fields.
 #
 # Arguments:
 #   None (reads ARG_* globals)
@@ -637,8 +750,8 @@ parse_args() {
 #   Nothing
 #
 # Exit codes:
-#   0 - At least one flag was supplied
-#   1 - No flags supplied
+#   0 - At least one configuration flag was supplied
+#   1 - No configuration flags supplied
 has_any_flag() {
   [[ -n "${ARG_REMOTE_USER}" ]] && return 0
   [[ -n "${ARG_REMOTE_HOSTS}" ]] && return 0
@@ -649,7 +762,6 @@ has_any_flag() {
   [[ -n "${ARG_SSHFS_OPTIONS}" ]] && return 0
   [[ -n "${ARG_PROBE_TIMEOUT}" ]] && return 0
   [[ "${ARG_UNINSTALL}" == "true" ]] && return 0
-  [[ "${ARG_DRY_RUN}" == "true" ]] && return 0
   return 1
 }
 
@@ -689,21 +801,22 @@ run_install() {
   expand_config_paths
   validate_configuration
 
-  local sshfs_binary
+  local sshfs_binary systemctl_binary
   sshfs_binary="$(resolve_sshfs_binary)"
+  systemctl_binary="$(resolve_systemctl_binary)"
   log info "Found sshfs at ${sshfs_binary}"
 
   local mount_bin="${USER_BIN_DIR}/sshfs-revolver-mount"
   local check_bin="${USER_BIN_DIR}/sshfs-revolver-check"
 
   if [[ "${ARG_DRY_RUN}" == "true" ]]; then
-    run_dry_run "${mount_bin}" "${check_bin}"
+    run_dry_run "${mount_bin}" "${check_bin}" "${systemctl_binary}"
     return 0
   fi
 
   detect_existing_install
   install_scripts
-  install_units "${mount_bin}" "${check_bin}"
+  install_units "${mount_bin}" "${check_bin}" "${systemctl_binary}"
 
   if [[ "${ARG_NO_LINGER}" == "false" ]]; then
     enable_lingering

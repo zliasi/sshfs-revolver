@@ -9,9 +9,11 @@
 #
 # Unhealthy is defined as either:
 #   - Path is not a mountpoint at all
-#   - Path is a mountpoint but stat() does not return within TIMEOUT_SECONDS
-#     (typical of an sshfs connection whose far end has gone away without
-#     closing the TCP session cleanly)
+#   - Path is a mountpoint but statfs() does not return within
+#     TIMEOUT_SECONDS (typical of an sshfs connection whose far end has
+#     gone away without closing the TCP session cleanly). statfs (stat -f)
+#     is used instead of stat because it always reaches the FUSE daemon,
+#     while plain stat can be answered from the kernel attribute cache.
 #
 # Usage:
 #   sshfs-revolver-check MOUNTPOINT
@@ -19,7 +21,8 @@
 # Exit codes:
 #   0 - Mount is unhealthy (caller should restart)
 #   1 - Mount is healthy
-#   2 - Invalid arguments
+#   255 - Invalid arguments (255 so ExecCondition reports failure instead
+#         of silently skipping; 1-254 mean "skip cleanly" to systemd)
 
 set -uo pipefail
 
@@ -43,6 +46,9 @@ log() {
 }
 
 # Reports whether the given path is responsive within TIMEOUT_SECONDS.
+# stat -f issues a statfs syscall, which always reaches the FUSE daemon;
+# plain stat can be served from the kernel attribute cache and report a
+# dead mount as healthy.
 #
 # Arguments:
 #   $1 - mountpoint: Absolute path to test
@@ -51,15 +57,18 @@ log() {
 #   Nothing
 #
 # Exit codes:
-#   0 - stat completed within timeout
-#   1 - stat hung or failed
+#   0 - statfs completed within timeout
+#   1 - statfs hung or failed
 is_mount_responsive() {
   local mountpoint="$1"
 
-  timeout "${TIMEOUT_SECONDS}" stat "${mountpoint}" >/dev/null 2>&1
+  timeout "${TIMEOUT_SECONDS}" stat -f -- "${mountpoint}" >/dev/null 2>&1
 }
 
-# Reports whether the given path is currently a mountpoint.
+# Reports whether the given path is currently a mountpoint. Bounded by
+# timeout because mountpoint(1) stats the path, which can block on a
+# hung FUSE mount; a timeout reads as "not mounted", which the caller
+# treats as unhealthy, the correct outcome for a hung mount.
 #
 # Arguments:
 #   $1 - mountpoint: Absolute path to test
@@ -69,11 +78,11 @@ is_mount_responsive() {
 #
 # Exit codes:
 #   0 - Path is a mountpoint
-#   1 - Path is not a mountpoint or check failed
+#   1 - Path is not a mountpoint, check failed, or check hung
 is_mounted() {
   local mountpoint="$1"
 
-  mountpoint -q "${mountpoint}" 2>/dev/null
+  timeout "${TIMEOUT_SECONDS}" mountpoint -q -- "${mountpoint}" 2>/dev/null
 }
 
 # Main entry point.
@@ -87,13 +96,13 @@ is_mounted() {
 # Exit codes:
 #   0 - Mount is unhealthy
 #   1 - Mount is healthy
-#   2 - Missing or invalid argument
+#   255 - Missing or invalid argument (ExecCondition failure)
 main() {
   local mountpoint="${1:-}"
 
   [[ -n "${mountpoint}" ]] || {
     log error "Mountpoint argument required"
-    return 2
+    return 255
   }
 
   if ! is_mounted "${mountpoint}"; then

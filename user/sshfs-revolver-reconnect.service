@@ -11,4 +11,4 @@ Description=sshfs-revolver Health Check
 [Service]
 Type=oneshot
 ExecCondition=__CHECK_BIN__ __MOUNTPOINT__
-ExecStart=/usr/bin/systemctl --user restart sshfs-revolver.service
+ExecStart=__SYSTEMCTL_BIN__ --user restart sshfs-revolver.service

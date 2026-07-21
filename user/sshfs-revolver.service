@@ -1,14 +1,18 @@
-# sshfs-revolver: long-running sshfs mount against the first reachable host.
-# The wrapper script in ExecStart probes each host in REMOTE_HOSTS, execs
-# sshfs in foreground mode against the first responder, and exits when sshfs
-# exits. Restart=always brings the unit back, which re-runs the probe and may
-# select a different host. Configuration is supplied via Environment= lines
+# sshfs-revolver: long-running sshfs mount against the first usable host.
+# The wrapper script in ExecStart probes each host in REMOTE_HOSTS with an
+# authenticated ssh test, execs sshfs in foreground mode against the first
+# host that accepts a login, and exits when sshfs exits. Restart=always
+# brings the unit back, which re-probes with the previous host demoted to
+# the back of the order. Configuration is supplied via Environment= lines
 # rendered at install time by the installer.
+
+# No After=network-online.target: that target only exists in the system
+# manager, not the user manager, so it cannot be ordered against here.
+# Early-boot starts before the network is up simply fail and are retried
+# via Restart=always with backoff.
 
 [Unit]
 Description=sshfs-revolver mount (__REMOTE_USER__@__REMOTE_HOSTS__:__REMOTE_PATH__ at __MOUNTPOINT__)
-After=network-online.target
-Wants=network-online.target
 
 [Service]
 Type=simple
@@ -22,7 +26,13 @@ Environment="SSHFS_OPTIONS=__SSHFS_OPTIONS__"
 Environment="PROBE_TIMEOUT=__PROBE_TIMEOUT__"
 ExecStart=__MOUNT_BIN__
 Restart=always
+# Backoff from 5s toward 60s when restarts keep failing (all hosts down),
+# then TimeoutStopSec keeps a hung sshfs from stalling a restart for the
+# default 90s; sshfs holds no unsaved state, so a quick SIGKILL is safe.
 RestartSec=5
+RestartSteps=6
+RestartMaxDelaySec=60
+TimeoutStopSec=10
 
 [Install]
 WantedBy=default.target
