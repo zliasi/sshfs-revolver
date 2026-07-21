@@ -34,6 +34,7 @@ readonly LEGACY_UNIT_FILES=(
 )
 
 readonly BIN_FILES=(
+  "sshfs-revolver"
   "sshfs-revolver-mount"
   "sshfs-revolver-check"
 )

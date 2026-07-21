@@ -175,23 +175,38 @@ rejected.
 
 ## Structure
 
-- `bin/` -- wrapper scripts (`sshfs-revolver-mount`, `sshfs-revolver-check`)
+- `bin/` -- management CLI (`sshfs-revolver`) and wrapper scripts
+  (`sshfs-revolver-mount`, `sshfs-revolver-check`)
 - `user/` -- templated systemd user units; the installer substitutes
   binary paths at install time, and per-instance configuration is read
   from `~/.config/sshfs-revolver/NAME.env` via `EnvironmentFile`
 
-## Status and logs
+## Management
+
+The installed `sshfs-revolver` command manages instances. The instance
+name may be omitted for every command when exactly one instance is
+installed.
 
 ```
-$ systemctl --user status sshfs-revolver@work.service
-$ systemctl --user list-timers
-$ journalctl --user-unit sshfs-revolver@work -f
-$ journalctl --user-unit sshfs-revolver-reconnect@work -f
+$ sshfs-revolver status [NAME]        service, timer, selected host, mount health
+$ sshfs-revolver list                 installed instance names
+$ sshfs-revolver start [NAME]         start mount and health check timer
+$ sshfs-revolver stop [NAME]          stop both until next start or boot
+$ sshfs-revolver restart [NAME]       force a host re-probe
+$ sshfs-revolver enable [NAME]        enable at boot and start now
+$ sshfs-revolver disable [NAME]       disable at boot and stop now
+$ sshfs-revolver logs [NAME] [ARGS]   mount unit journal; ARGS go to journalctl
 ```
 
-To force a re-probe (useful when the current host is degraded but not yet
-hung enough to fail the health check):
+Example status output:
 
 ```
-$ systemctl --user restart sshfs-revolver@work.service
+$ sshfs-revolver status
+NAME             SERVICE    TIMER      HOST                         MOUNTPOINT               MOUNT
+work             active     active     front02.example.org          /home/dennis/remote      healthy
 ```
+
+`restart` is the way to force a host swap when the current host is
+degraded but not yet hung enough to fail the health check. The
+underlying units remain plain systemd, so `systemctl --user` and
+`journalctl --user-unit sshfs-revolver@NAME` work as usual.

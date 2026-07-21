@@ -1,0 +1,466 @@
+#!/usr/bin/env bash
+# sshfs-revolver: management CLI for installed sshfs-revolver instances.
+#
+# Operates on the per-instance configuration files in
+# ~/.config/sshfs-revolver and the templated systemd user units the
+# installer set up. The instance name may be omitted for every command
+# when exactly one instance is installed.
+#
+# Usage:
+#   sshfs-revolver COMMAND [NAME] [ARGS]
+#
+# Commands:
+#   status [NAME]        Show service, timer, selected host, and mount
+#                        health (all instances when NAME is omitted and
+#                        several exist)
+#   list                 List installed instance names
+#   start [NAME]         Start the mount and its health check timer
+#   stop [NAME]          Stop the mount and its health check timer until
+#                        the next start or boot
+#   restart [NAME]       Restart the mount, forcing a host re-probe
+#   enable [NAME]        Enable at boot and start now
+#   disable [NAME]       Disable at boot and stop now
+#   logs [NAME] [ARGS]   Show the mount unit's journal; extra ARGS are
+#                        passed to journalctl (e.g. -f)
+#   help                 Show this help message
+#
+# Exit codes:
+#   0   Success
+#   1   Unknown command, unknown instance, or operation failure
+
+set -euo pipefail
+
+readonly CONFIG_DIR="${HOME}/.config/sshfs-revolver"
+readonly HEALTH_TIMEOUT_SECONDS=5
+
+# Writes a tagged log line to stderr.
+#
+# Arguments:
+#   $1 - level: Severity tag (info, warn, error)
+#   $@ - message: Remaining args concatenated as the log message
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - Always succeeds
+log() {
+  local level="$1"
+  shift
+  echo "sshfs-revolver [${level}] $*" >&2
+}
+
+# Prints usage information.
+#
+# Arguments:
+#   None
+#
+# Returns:
+#   Usage text to stdout
+#
+# Exit codes:
+#   0 - Always succeeds
+print_usage() {
+  cat <<'EOF'
+Usage: sshfs-revolver COMMAND [NAME] [ARGS]
+
+Manage installed sshfs-revolver instances. NAME may be omitted for every
+command when exactly one instance is installed.
+
+Commands:
+  status [NAME]        Show service, timer, selected host, and mount health
+  list                 List installed instance names
+  start [NAME]         Start the mount and its health check timer
+  stop [NAME]          Stop the mount and its health check timer
+  restart [NAME]       Restart the mount, forcing a host re-probe
+  enable [NAME]        Enable at boot and start now
+  disable [NAME]       Disable at boot and stop now
+  logs [NAME] [ARGS]   Show the mount unit's journal; ARGS go to journalctl
+  help                 Show this help message
+EOF
+}
+
+# Lists installed instance names, one per line.
+#
+# Arguments:
+#   None
+#
+# Returns:
+#   Instance names on stdout (nothing when none are installed)
+#
+# Exit codes:
+#   0 - Always succeeds
+list_instances() {
+  local env_file
+
+  for env_file in "${CONFIG_DIR}"/*.env; do
+    [[ -f "${env_file}" ]] || continue
+    basename "${env_file}" .env
+  done
+}
+
+# Reports whether the given instance is installed.
+#
+# Arguments:
+#   $1 - name: Instance name
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - Instance exists
+#   1 - Instance does not exist
+instance_exists() {
+  local name="$1"
+
+  [[ -f "${CONFIG_DIR}/${name}.env" ]]
+}
+
+# Resolves the instance to operate on: the given name when non-empty,
+# otherwise the sole installed instance.
+#
+# Arguments:
+#   $1 - name: Requested instance name, possibly empty
+#
+# Returns:
+#   Resolved instance name on stdout
+#
+# Exit codes:
+#   0 - Instance resolved
+#   1 - Unknown name, no instances, or ambiguous choice
+resolve_instance() {
+  local name="$1"
+  local -a instances
+
+  if [[ -n "${name}" ]]; then
+    instance_exists "${name}" || {
+      log error "No such instance: ${name}"
+      return 1
+    }
+    echo "${name}"
+    return 0
+  fi
+
+  mapfile -t instances < <(list_instances)
+
+  case "${#instances[@]}" in
+    0)
+      log error "No instances installed; run install.sh first"
+      return 1
+      ;;
+    1)
+      echo "${instances[0]}"
+      ;;
+    *)
+      log error "Several instances installed (${instances[*]}); specify a name"
+      return 1
+      ;;
+  esac
+}
+
+# Reads the mountpoint from an instance's environment file.
+#
+# Arguments:
+#   $1 - name: Instance name
+#
+# Returns:
+#   Mountpoint path on stdout (empty if the file lacks one)
+#
+# Exit codes:
+#   0 - Always succeeds
+instance_mountpoint() {
+  local name="$1"
+
+  sed -n 's/^MOUNTPOINT="\(.*\)"$/\1/p' "${CONFIG_DIR}/${name}.env"
+}
+
+# Extracts the remote host from the sshfs mount source of a mountpoint.
+#
+# Arguments:
+#   $1 - mountpoint: Absolute path of the mount
+#
+# Returns:
+#   Hostname on stdout, or "-" when the path is not mounted
+#
+# Exit codes:
+#   0 - Always succeeds
+mounted_host() {
+  local mountpoint="$1"
+  local source host
+
+  source="$(findmnt --noheadings --output SOURCE "${mountpoint}" 2>/dev/null)" || {
+    echo "-"
+    return 0
+  }
+
+  host="${source#*@}"
+  echo "${host%%:*}"
+}
+
+# Classifies the health of an instance's mountpoint.
+#
+# Arguments:
+#   $1 - mountpoint: Absolute path of the mount
+#
+# Returns:
+#   One of "healthy", "unresponsive", "not-mounted" on stdout
+#
+# Exit codes:
+#   0 - Always succeeds
+mount_health() {
+  local mountpoint="$1"
+
+  if ! timeout "${HEALTH_TIMEOUT_SECONDS}" mountpoint -q -- "${mountpoint}" 2>/dev/null; then
+    echo "not-mounted"
+    return 0
+  fi
+
+  if timeout "${HEALTH_TIMEOUT_SECONDS}" stat -f -- "${mountpoint}" >/dev/null 2>&1; then
+    echo "healthy"
+  else
+    echo "unresponsive"
+  fi
+}
+
+# Prints one status line for an instance.
+#
+# Arguments:
+#   $1 - name: Instance name
+#
+# Returns:
+#   Formatted status line on stdout
+#
+# Exit codes:
+#   0 - Always succeeds
+print_instance_status() {
+  local name="$1"
+  local mountpoint service_state timer_state host health
+
+  mountpoint="$(instance_mountpoint "${name}")"
+  service_state="$(systemctl --user is-active "sshfs-revolver@${name}.service" 2>/dev/null)" || true
+  timer_state="$(systemctl --user is-active "sshfs-revolver-reconnect@${name}.timer" 2>/dev/null)" || true
+  host="$(mounted_host "${mountpoint}")"
+  health="$(mount_health "${mountpoint}")"
+
+  printf '%-16s %-10s %-10s %-28s %-24s %s\n' \
+    "${name}" "${service_state:-unknown}" "${timer_state:-unknown}" \
+    "${host}" "${mountpoint:--}" "${health}"
+}
+
+# Shows status for one instance or all installed instances.
+#
+# Arguments:
+#   $1 - name: Instance name, possibly empty for all
+#
+# Returns:
+#   Status table on stdout
+#
+# Exit codes:
+#   0 - Success
+#   1 - Unknown instance or none installed
+cmd_status() {
+  local name="$1"
+  local -a instances
+
+  if [[ -n "${name}" ]]; then
+    instance_exists "${name}" || {
+      log error "No such instance: ${name}"
+      return 1
+    }
+    instances=("${name}")
+  else
+    mapfile -t instances < <(list_instances)
+    [[ "${#instances[@]}" -ge 1 ]] || {
+      log error "No instances installed; run install.sh first"
+      return 1
+    }
+  fi
+
+  printf '%-16s %-10s %-10s %-28s %-24s %s\n' \
+    "NAME" "SERVICE" "TIMER" "HOST" "MOUNTPOINT" "MOUNT"
+  for instance in "${instances[@]}"; do
+    print_instance_status "${instance}"
+  done
+}
+
+# Starts an instance's mount service and health check timer.
+#
+# Arguments:
+#   $1 - name: Resolved instance name
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - Success
+#   Non-zero - systemctl failure
+cmd_start() {
+  local name="$1"
+
+  systemctl --user start \
+    "sshfs-revolver@${name}.service" \
+    "sshfs-revolver-reconnect@${name}.timer"
+  log info "Instance ${name} started"
+}
+
+# Stops an instance's health check timer and mount service. The timer
+# goes first so it cannot resurrect the service in between.
+#
+# Arguments:
+#   $1 - name: Resolved instance name
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - Success
+#   Non-zero - systemctl failure
+cmd_stop() {
+  local name="$1"
+
+  systemctl --user stop "sshfs-revolver-reconnect@${name}.timer"
+  systemctl --user stop "sshfs-revolver@${name}.service"
+  log info "Instance ${name} stopped; starts again at next boot unless disabled"
+}
+
+# Restarts an instance's mount service, forcing a host re-probe.
+#
+# Arguments:
+#   $1 - name: Resolved instance name
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - Success
+#   Non-zero - systemctl failure
+cmd_restart() {
+  local name="$1"
+
+  systemctl --user restart "sshfs-revolver@${name}.service"
+  log info "Instance ${name} restarted"
+}
+
+# Enables an instance at boot and starts it now.
+#
+# Arguments:
+#   $1 - name: Resolved instance name
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - Success
+#   Non-zero - systemctl failure
+cmd_enable() {
+  local name="$1"
+
+  systemctl --user enable --now \
+    "sshfs-revolver@${name}.service" \
+    "sshfs-revolver-reconnect@${name}.timer"
+  log info "Instance ${name} enabled and started"
+}
+
+# Disables an instance at boot and stops it now.
+#
+# Arguments:
+#   $1 - name: Resolved instance name
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - Success
+#   Non-zero - systemctl failure
+cmd_disable() {
+  local name="$1"
+
+  systemctl --user disable --now \
+    "sshfs-revolver-reconnect@${name}.timer" \
+    "sshfs-revolver@${name}.service"
+  log info "Instance ${name} disabled and stopped"
+}
+
+# Shows the journal of an instance's mount unit.
+#
+# Arguments:
+#   $1 - name: Resolved instance name
+#   $@ - Remaining args passed through to journalctl
+#
+# Returns:
+#   Does not return (exec replaces this process)
+#
+# Exit codes:
+#   Non-zero - exec or journalctl failure
+cmd_logs() {
+  local name="$1"
+  shift
+
+  exec journalctl --user-unit "sshfs-revolver@${name}" "$@"
+}
+
+# Main entry point: dispatches the sub-command.
+#
+# Arguments:
+#   $@ - Command line: COMMAND [NAME] [ARGS]
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - Success
+#   1 - Unknown command or operation failure
+main() {
+  local command="${1:-help}"
+  [[ $# -gt 0 ]] && shift
+
+  # A first non-option argument is the instance name; option-style
+  # arguments (e.g. journalctl flags for logs) are left in place.
+  # resolve_instance and cmd_status reject names that do not exist.
+  local name=""
+  if [[ $# -gt 0 && "$1" != -* ]]; then
+    name="$1"
+    shift
+  fi
+
+  case "${command}" in
+    status)
+      [[ $# -eq 0 ]] || {
+        log error "Unexpected argument: $1"
+        return 1
+      }
+      cmd_status "${name}"
+      ;;
+    list)
+      [[ $# -eq 0 && -z "${name}" ]] || {
+        log error "list takes no arguments"
+        return 1
+      }
+      list_instances
+      ;;
+    start | stop | restart | enable | disable)
+      [[ $# -eq 0 ]] || {
+        log error "Unexpected argument: $1"
+        return 1
+      }
+      local resolved
+      resolved="$(resolve_instance "${name}")"
+      "cmd_${command}" "${resolved}"
+      ;;
+    logs)
+      local resolved
+      resolved="$(resolve_instance "${name}")"
+      cmd_logs "${resolved}" "$@"
+      ;;
+    help | --help | -h)
+      print_usage
+      ;;
+    *)
+      log error "Unknown command: ${command}"
+      print_usage >&2
+      return 1
+      ;;
+  esac
+}
+
+main "$@"
