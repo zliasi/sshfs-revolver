@@ -15,10 +15,19 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_DIR
 readonly USER_UNIT_DIR="${HOME}/.config/systemd/user"
 readonly USER_BIN_DIR="${HOME}/.local/bin"
+readonly CONFIG_DIR="${HOME}/.config/sshfs-revolver"
 readonly TEMPLATE_DIR="${SCRIPT_DIR}/user"
 readonly BIN_TEMPLATE_DIR="${SCRIPT_DIR}/bin"
 
 readonly UNIT_FILES=(
+  "sshfs-revolver@.service"
+  "sshfs-revolver-reconnect@.service"
+  "sshfs-revolver-reconnect@.timer"
+)
+
+# Pre-templating unit names; removed on uninstall so upgrades from the
+# single-mount layout do not leave orphaned units behind.
+readonly LEGACY_UNIT_FILES=(
   "sshfs-revolver.service"
   "sshfs-revolver-reconnect.service"
   "sshfs-revolver-reconnect.timer"
@@ -29,6 +38,7 @@ readonly BIN_FILES=(
   "sshfs-revolver-check"
 )
 
+readonly DEFAULT_INSTANCE_NAME="default"
 readonly DEFAULT_SSH_PORT="22"
 readonly DEFAULT_PROBE_TIMEOUT="3"
 readonly DEFAULT_SSHFS_OPTIONS="reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,ConnectTimeout=10,StrictHostKeyChecking=accept-new"
@@ -48,8 +58,14 @@ print_usage() {
 Usage: ./install.sh [OPTIONS]
 
 Install or uninstall sshfs-revolver as a user-level systemd service.
+Each install configures one named instance; run the installer once per
+mount. Instances are independent: hosts, remote user, key, and options
+may all differ between them.
 
 Options:
+  --name NAME             Instance name (default: default); selects the
+                          config file ~/.config/sshfs-revolver/NAME.env
+                          and the sshfs-revolver@NAME unit instance
   --remote-user USER      SSH username on the remote host
   --remote-hosts HOSTS    Space-separated list of candidate hosts (failover order)
   --remote-path PATH      Absolute remote path to mount
@@ -62,23 +78,35 @@ Options:
                           StrictHostKeyChecking=accept-new)
   --probe-timeout SECS    ssh probe ConnectTimeout in seconds (default: 3)
   --no-linger             Do not enable systemd lingering (boot persistence skipped)
-  --uninstall             Stop, disable, and remove the installed services
-  --dry-run               Print rendered unit files instead of installing
+  --uninstall             Remove one instance (with --name) or everything
+                          (without --name)
+  --dry-run               Print rendered unit and config files instead of
+                          installing
   --help                  Show this help message
 
 Interactive mode (no configuration flags):
   ./install.sh
 
---no-linger and --dry-run modify the flow without supplying configuration,
-so either may be combined with interactive prompting.
+--no-linger, --dry-run, and --name modify the flow without supplying
+mount configuration, so any of them may be combined with interactive
+prompting.
 
-Non-interactive example:
+Non-interactive example, two instances with different remote users:
   ./install.sh \
+    --name work \
     --remote-user dennis \
     --remote-hosts "front01.example.org front02.example.org" \
     --remote-path /home/dennis \
     --mountpoint /home/dennis/remote \
     --identity-file /home/dennis/.ssh/id_ed25519
+
+  ./install.sh \
+    --name archive \
+    --remote-user dl7xb \
+    --remote-hosts "store01.example.org store02.example.org" \
+    --remote-path /archive/dl7xb \
+    --mountpoint /home/dennis/archive \
+    --identity-file /home/dennis/.ssh/id_ed25519_archive
 EOF
 }
 
@@ -214,6 +242,52 @@ validate_positive_integer() {
   }
 }
 
+# Validates an instance name: leading alphanumeric, then alphanumerics,
+# dot, underscore, or hyphen. The name becomes part of a systemd unit
+# instance, a filename, and the rotation state file path, so it must
+# need no escaping in any of them.
+#
+# Arguments:
+#   $1 - name: Instance name to check
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - Name is acceptable
+#   1 - Name is empty or contains forbidden characters
+validate_instance_name() {
+  local name="$1"
+
+  [[ "${name}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || {
+    log error "Instance name must start alphanumeric and contain only letters, digits, dots, underscores, and hyphens: ${name}"
+    return 1
+  }
+}
+
+# Validates that a value is safe to embed in a double-quoted systemd
+# EnvironmentFile assignment: no double quotes, backslashes, or newlines.
+#
+# Arguments:
+#   $1 - field_name: Human-readable field label for error messages
+#   $2 - value: Value to check
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - Value is safe
+#   1 - Value contains forbidden characters
+validate_env_value() {
+  local field_name="$1"
+  local value="$2"
+
+  if [[ "${value}" == *[\"\\]* || "${value}" == *$'\n'* ]]; then
+    log error "${field_name} must not contain double quotes, backslashes, or newlines"
+    return 1
+  fi
+}
+
 # Validates the host list: non-empty and restricted to hostname
 # characters (letters, digits, dot, hyphen) separated by spaces. A
 # whitelist, rather than blocking known-bad metacharacters, keeps the
@@ -344,13 +418,14 @@ prompt_with_default() {
 #   None
 #
 # Returns:
-#   Sets globals: CFG_REMOTE_USER, CFG_REMOTE_HOSTS, CFG_REMOTE_PATH,
-#   CFG_MOUNTPOINT, CFG_IDENTITY_FILE, CFG_SSH_PORT, CFG_SSHFS_OPTIONS,
-#   CFG_PROBE_TIMEOUT
+#   Sets globals: CFG_NAME, CFG_REMOTE_USER, CFG_REMOTE_HOSTS,
+#   CFG_REMOTE_PATH, CFG_MOUNTPOINT, CFG_IDENTITY_FILE, CFG_SSH_PORT,
+#   CFG_SSHFS_OPTIONS, CFG_PROBE_TIMEOUT
 #
 # Exit codes:
 #   0 - Always succeeds
 prompt_all_fields() {
+  CFG_NAME="$(prompt_with_default "Instance name" "${ARG_NAME:-${DEFAULT_INSTANCE_NAME}}")"
   CFG_REMOTE_USER="$(prompt_with_default "SSH username on remote host" "")"
   CFG_REMOTE_HOSTS="$(prompt_with_default "Remote hosts (space-separated, failover order)" "")"
   CFG_REMOTE_PATH="$(prompt_with_default "Remote path to mount" "")"
@@ -388,23 +463,30 @@ expand_config_paths() {
 #   0 - All values valid
 #   1 - At least one value invalid
 validate_configuration() {
+  validate_instance_name "${CFG_NAME}"
   validate_non_empty "remote user" "${CFG_REMOTE_USER}"
+  validate_env_value "remote user" "${CFG_REMOTE_USER}"
   validate_hosts "${CFG_REMOTE_HOSTS}"
   validate_non_empty "remote path" "${CFG_REMOTE_PATH}"
   validate_absolute_path "remote path" "${CFG_REMOTE_PATH}"
+  validate_env_value "remote path" "${CFG_REMOTE_PATH}"
   validate_non_empty "mountpoint" "${CFG_MOUNTPOINT}"
   validate_absolute_path "mountpoint" "${CFG_MOUNTPOINT}"
+  validate_env_value "mountpoint" "${CFG_MOUNTPOINT}"
   validate_non_empty "identity file" "${CFG_IDENTITY_FILE}"
   validate_absolute_path "identity file" "${CFG_IDENTITY_FILE}"
+  validate_env_value "identity file" "${CFG_IDENTITY_FILE}"
   validate_identity_file "${CFG_IDENTITY_FILE}"
   validate_port "${CFG_SSH_PORT}"
   validate_non_empty "sshfs options" "${CFG_SSHFS_OPTIONS}"
+  validate_env_value "sshfs options" "${CFG_SSHFS_OPTIONS}"
   validate_positive_integer "probe timeout" "${CFG_PROBE_TIMEOUT}"
 }
 
-# Renders a template file with all placeholder substitutions. Literal %
-# in substituted values is escaped as %% so systemd does not interpret
-# it as a unit specifier.
+# Renders a unit template with the binary-path substitutions. Mount
+# configuration is not substituted here; it lives in the per-instance
+# environment file. Literal % in substituted values is escaped as %% so
+# systemd does not interpret it as a unit specifier.
 #
 # Arguments:
 #   $1 - template_path: Path to the template
@@ -433,14 +515,6 @@ render_template() {
     [__MOUNT_BIN__]="${mount_bin}"
     [__CHECK_BIN__]="${check_bin}"
     [__SYSTEMCTL_BIN__]="${systemctl_bin}"
-    [__REMOTE_USER__]="${CFG_REMOTE_USER}"
-    [__REMOTE_HOSTS__]="${CFG_REMOTE_HOSTS}"
-    [__REMOTE_PATH__]="${CFG_REMOTE_PATH}"
-    [__MOUNTPOINT__]="${CFG_MOUNTPOINT}"
-    [__IDENTITY_FILE__]="${CFG_IDENTITY_FILE}"
-    [__SSH_PORT__]="${CFG_SSH_PORT}"
-    [__SSHFS_OPTIONS__]="${CFG_SSHFS_OPTIONS}"
-    [__PROBE_TIMEOUT__]="${CFG_PROBE_TIMEOUT}"
   )
 
   local content value
@@ -453,11 +527,101 @@ render_template() {
   echo "${content}"
 }
 
-# Warns the user if any unit or script files already exist at the install
-# destinations (they will be overwritten).
+# Renders the per-instance environment file consumed by the unit
+# templates via EnvironmentFile. Values are double-quoted; the
+# validators reject quotes, backslashes, and newlines, so no further
+# escaping is needed.
 #
 # Arguments:
-#   None
+#   None (reads CFG_* globals)
+#
+# Returns:
+#   Environment file content on stdout
+#
+# Exit codes:
+#   0 - Always succeeds
+render_env_file() {
+  cat <<EOF
+# sshfs-revolver instance configuration, rendered by install.sh.
+# Consumed by sshfs-revolver@${CFG_NAME} and its health check units.
+REMOTE_USER="${CFG_REMOTE_USER}"
+REMOTE_HOSTS="${CFG_REMOTE_HOSTS}"
+REMOTE_PATH="${CFG_REMOTE_PATH}"
+MOUNTPOINT="${CFG_MOUNTPOINT}"
+IDENTITY_FILE="${CFG_IDENTITY_FILE}"
+SSH_PORT="${CFG_SSH_PORT}"
+SSHFS_OPTIONS="${CFG_SSHFS_OPTIONS}"
+PROBE_TIMEOUT="${CFG_PROBE_TIMEOUT}"
+EOF
+}
+
+# Returns the environment file path for an instance name.
+#
+# Arguments:
+#   $1 - name: Instance name
+#
+# Returns:
+#   Path on stdout
+#
+# Exit codes:
+#   0 - Always succeeds
+env_file_path() {
+  local name="$1"
+
+  echo "${CONFIG_DIR}/${name}.env"
+}
+
+# Fails when another instance already claims the configured mountpoint;
+# two sshfs processes mounting the same directory would stack and
+# shadow each other.
+#
+# Arguments:
+#   None (reads CFG_NAME and CFG_MOUNTPOINT)
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - Mountpoint is free
+#   1 - Mountpoint already used by another instance
+detect_mountpoint_conflict() {
+  local env_file name
+
+  for env_file in "${CONFIG_DIR}"/*.env; do
+    [[ -f "${env_file}" ]] || continue
+    name="$(basename "${env_file}" .env)"
+    [[ "${name}" == "${CFG_NAME}" ]] && continue
+    if grep -qxF "MOUNTPOINT=\"${CFG_MOUNTPOINT}\"" "${env_file}"; then
+      log error "Mountpoint ${CFG_MOUNTPOINT} already used by instance ${name}"
+      return 1
+    fi
+  done
+}
+
+# Installs the per-instance environment file.
+#
+# Arguments:
+#   None (reads CFG_* globals)
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - Success
+install_env_file() {
+  local env_file
+  env_file="$(env_file_path "${CFG_NAME}")"
+
+  mkdir -p "${CONFIG_DIR}"
+  log info "Installing instance config to ${env_file}"
+  render_env_file | install -m 600 /dev/stdin "${env_file}"
+}
+
+# Warns the user if shared files or this instance's config already exist
+# at the install destinations (they will be overwritten).
+#
+# Arguments:
+#   None (reads CFG_NAME)
 #
 # Returns:
 #   Nothing
@@ -474,6 +638,8 @@ detect_existing_install() {
   for bin_file in "${BIN_FILES[@]}"; do
     [[ -f "${USER_BIN_DIR}/${bin_file}" ]] && found=true
   done
+
+  [[ -f "$(env_file_path "${CFG_NAME}")" ]] && found=true
 
   if [[ "${found}" == "true" ]]; then
     log warn "Existing install detected; files will be overwritten"
@@ -547,10 +713,13 @@ enable_lingering() {
   }
 }
 
-# Reloads the user systemd daemon and enables/starts the units.
+# Reloads the user systemd daemon and enables/starts this instance's
+# units. The explicit restart applies updated configuration when the
+# instance was already running (enable --now alone would leave the old
+# process in place).
 #
 # Arguments:
-#   None
+#   None (reads CFG_NAME)
 #
 # Returns:
 #   Nothing
@@ -560,25 +729,74 @@ enable_lingering() {
 start_services() {
   systemctl --user daemon-reload
   systemctl --user enable --now \
-    sshfs-revolver.service \
-    sshfs-revolver-reconnect.timer
-  log info "View logs with: journalctl --user-unit sshfs-revolver -f"
+    "sshfs-revolver@${CFG_NAME}.service" \
+    "sshfs-revolver-reconnect@${CFG_NAME}.timer"
+  systemctl --user restart "sshfs-revolver@${CFG_NAME}.service"
+  log info "View logs with: journalctl --user-unit sshfs-revolver@${CFG_NAME} -f"
 }
 
-# Stops, disables, and removes installed unit files and bin scripts.
-# Lingering is left enabled (other services may rely on it).
+# Stops and disables one instance's units and removes its config file.
+# Shared unit templates and scripts are left in place.
 #
 # Arguments:
-#   None
+#   $1 - name: Instance name
 #
 # Returns:
 #   Nothing
 #
 # Exit codes:
 #   0 - Success
+uninstall_instance() {
+  local name="$1"
+
+  log info "Removing instance ${name}"
+  systemctl --user stop \
+    "sshfs-revolver@${name}.service" \
+    "sshfs-revolver-reconnect@${name}.timer" 2>/dev/null || true
+  systemctl --user disable \
+    "sshfs-revolver@${name}.service" \
+    "sshfs-revolver-reconnect@${name}.timer" 2>/dev/null || true
+  rm -f "$(env_file_path "${name}")"
+}
+
+# Uninstalls sshfs-revolver: one instance when a name is given, otherwise
+# every instance found in the config directory plus the shared unit
+# templates, legacy single-mount units, and bin scripts. Lingering is
+# left enabled (other services may rely on it).
+#
+# Arguments:
+#   $1 - name: Instance name to remove, or empty for a full uninstall
+#
+# Returns:
+#   Nothing
+#
+# Exit codes:
+#   0 - Success
+#   1 - Named instance does not exist
 uninstall() {
+  local name="$1"
+
+  if [[ -n "${name}" ]]; then
+    validate_instance_name "${name}"
+    [[ -f "$(env_file_path "${name}")" ]] || {
+      log error "No such instance: ${name}"
+      return 1
+    }
+    uninstall_instance "${name}"
+    systemctl --user daemon-reload
+    log info "Instance ${name} removed; shared units and scripts kept"
+    return 0
+  fi
+
   log info "Uninstalling sshfs-revolver"
 
+  local env_file
+  for env_file in "${CONFIG_DIR}"/*.env; do
+    [[ -f "${env_file}" ]] || continue
+    uninstall_instance "$(basename "${env_file}" .env)"
+  done
+
+  # Legacy single-mount units from installs that predate templating.
   systemctl --user stop \
     sshfs-revolver.service \
     sshfs-revolver-reconnect.timer 2>/dev/null || true
@@ -586,7 +804,7 @@ uninstall() {
     sshfs-revolver.service \
     sshfs-revolver-reconnect.timer 2>/dev/null || true
 
-  for unit_file in "${UNIT_FILES[@]}"; do
+  for unit_file in "${UNIT_FILES[@]}" "${LEGACY_UNIT_FILES[@]}"; do
     rm -f "${USER_UNIT_DIR}/${unit_file}"
   done
 
@@ -594,11 +812,13 @@ uninstall() {
     rm -f "${USER_BIN_DIR}/${bin_file}"
   done
 
+  rmdir "${CONFIG_DIR}" 2>/dev/null || true
   systemctl --user daemon-reload
   log info "Uninstall complete; lingering left as-is"
 }
 
-# Prints rendered unit files to stdout for review without installing.
+# Prints rendered unit and instance config files to stdout for review
+# without installing.
 #
 # Arguments:
 #   $1 - mount_bin: Absolute path placeholder for sshfs-revolver-mount
@@ -622,6 +842,10 @@ run_dry_run() {
       "${mount_bin}" "${check_bin}" "${systemctl_bin}"
     echo ""
   done
+
+  echo "--- ${CFG_NAME}.env ---"
+  render_env_file
+  echo ""
 }
 
 # Validates that a value-taking option received a non-empty value.
@@ -652,14 +876,16 @@ require_option_value() {
 #   $@ - Command-line arguments
 #
 # Returns:
-#   Sets globals: ARG_REMOTE_USER, ARG_REMOTE_HOSTS, ARG_REMOTE_PATH,
-#   ARG_MOUNTPOINT, ARG_IDENTITY_FILE, ARG_SSH_PORT, ARG_SSHFS_OPTIONS,
-#   ARG_PROBE_TIMEOUT, ARG_NO_LINGER, ARG_UNINSTALL, ARG_DRY_RUN, ARG_HELP
+#   Sets globals: ARG_NAME, ARG_REMOTE_USER, ARG_REMOTE_HOSTS,
+#   ARG_REMOTE_PATH, ARG_MOUNTPOINT, ARG_IDENTITY_FILE, ARG_SSH_PORT,
+#   ARG_SSHFS_OPTIONS, ARG_PROBE_TIMEOUT, ARG_NO_LINGER, ARG_UNINSTALL,
+#   ARG_DRY_RUN, ARG_HELP
 #
 # Exit codes:
 #   0 - Success
 #   1 - Invalid argument
 parse_args() {
+  ARG_NAME=""
   ARG_REMOTE_USER=""
   ARG_REMOTE_HOSTS=""
   ARG_REMOTE_PATH=""
@@ -677,10 +903,14 @@ parse_args() {
     case "$1" in
       # First pass (;;& falls through): every value-taking option must
       # have a non-empty value before the per-option assignment below.
-      --remote-user | --remote-hosts | --remote-path | --mountpoint | \
+      --name | --remote-user | --remote-hosts | --remote-path | --mountpoint | \
         --identity-file | --ssh-port | --sshfs-options | --probe-timeout)
         require_option_value "$1" "${2:-}" || return 1
         ;;&
+      --name)
+        ARG_NAME="$2"
+        shift 2
+        ;;
       --remote-user)
         ARG_REMOTE_USER="$2"
         shift 2
@@ -739,9 +969,10 @@ parse_args() {
 }
 
 # Reports whether any configuration flag was supplied (used to decide
-# between interactive and non-interactive flow). Mode flags such as
-# --no-linger and --dry-run do not count: they carry no configuration,
-# so on their own the installer still prompts for the required fields.
+# between interactive and non-interactive flow). Mode flags do not
+# count: --no-linger and --dry-run carry no configuration, and --name
+# only selects the instance, so on their own the installer still
+# prompts for the required fields.
 #
 # Arguments:
 #   None (reads ARG_* globals)
@@ -777,6 +1008,7 @@ has_any_flag() {
 # Exit codes:
 #   0 - Always succeeds
 configure_from_flags() {
+  CFG_NAME="${ARG_NAME:-${DEFAULT_INSTANCE_NAME}}"
   CFG_REMOTE_USER="${ARG_REMOTE_USER}"
   CFG_REMOTE_HOSTS="${ARG_REMOTE_HOSTS}"
   CFG_REMOTE_PATH="${ARG_REMOTE_PATH}"
@@ -800,6 +1032,7 @@ configure_from_flags() {
 run_install() {
   expand_config_paths
   validate_configuration
+  detect_mountpoint_conflict
 
   local sshfs_binary systemctl_binary
   sshfs_binary="$(resolve_sshfs_binary)"
@@ -817,6 +1050,7 @@ run_install() {
   detect_existing_install
   install_scripts
   install_units "${mount_bin}" "${check_bin}" "${systemctl_binary}"
+  install_env_file
 
   if [[ "${ARG_NO_LINGER}" == "false" ]]; then
     enable_lingering
@@ -825,7 +1059,7 @@ run_install() {
   fi
 
   start_services
-  log info "sshfs-revolver installed"
+  log info "Instance ${CFG_NAME} installed"
 }
 
 # Main entry point.
@@ -848,7 +1082,7 @@ main() {
   fi
 
   if [[ "${ARG_UNINSTALL}" == "true" ]]; then
-    uninstall
+    uninstall "${ARG_NAME}"
     return 0
   fi
 

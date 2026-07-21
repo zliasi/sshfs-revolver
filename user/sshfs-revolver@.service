@@ -1,0 +1,34 @@
+# sshfs-revolver@<name>: long-running sshfs mount against the first usable
+# host, one instance per configured mount. The instance name selects the
+# configuration file %h/.config/sshfs-revolver/<name>.env, rendered by the
+# installer, which supplies REMOTE_USER, REMOTE_HOSTS, and the rest of the
+# wrapper's environment. The wrapper probes each host with an authenticated
+# ssh test, execs sshfs in foreground mode against the first host that
+# accepts a login, and exits when sshfs exits. Restart=always brings the
+# unit back, which re-probes with the previous host demoted to the back of
+# the order.
+#
+# No After=network-online.target: that target only exists in the system
+# manager, not the user manager, so it cannot be ordered against here.
+# Early-boot starts before the network is up simply fail and are retried
+# via Restart=always with backoff.
+
+[Unit]
+Description=sshfs-revolver mount (%i)
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/sshfs-revolver/%i.env
+Environment=INSTANCE_NAME=%i
+ExecStart=__MOUNT_BIN__
+Restart=always
+# Backoff from 5s toward 60s when restarts keep failing (all hosts down),
+# then TimeoutStopSec keeps a hung sshfs from stalling a restart for the
+# default 90s; sshfs holds no unsaved state, so a quick SIGKILL is safe.
+RestartSec=5
+RestartSteps=6
+RestartMaxDelaySec=60
+TimeoutStopSec=10
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,18 @@
+# Health probe oneshot fired periodically by the matching instance of
+# sshfs-revolver-reconnect@.timer. ExecCondition runs the check script
+# against the instance's MOUNTPOINT (supplied by the same environment
+# file the mount unit uses; ${MOUNTPOINT} expands to a single argument).
+# The check exits 0 only when the mount is unhealthy (not mounted, or
+# statfs does not return within the check timeout). On unhealthy,
+# ExecStart restarts the matching mount instance, which lazy-unmounts
+# and re-probes the host list. On healthy, the ExecCondition exits
+# non-zero and the restart is skipped without error.
+
+[Unit]
+Description=sshfs-revolver health check (%i)
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/sshfs-revolver/%i.env
+ExecCondition=__CHECK_BIN__ ${MOUNTPOINT}
+ExecStart=__SYSTEMCTL_BIN__ --user restart sshfs-revolver@%i.service

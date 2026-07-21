@@ -1,0 +1,21 @@
+# Drives the health probe for one instance every 30 seconds; the timer
+# instance activates the matching sshfs-revolver-reconnect@.service
+# instance. OnStartupSec gives the mount unit a short head start before
+# the first check; AccuracySec=1s narrows the default firing window so a
+# swap happens within roughly one timer period of detection.
+#
+# No After= on the mount service: timers start before timers.target,
+# which precedes basic.target and therefore every ordinary service, so
+# ordering a timer after a service creates an unbreakable boot-time
+# cycle. The OnStartupSec delay provides the head start instead.
+
+[Unit]
+Description=sshfs-revolver health check timer (%i)
+
+[Timer]
+OnStartupSec=10s
+OnUnitActiveSec=30s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

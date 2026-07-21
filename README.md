@@ -2,19 +2,24 @@
 
 Multi-host failover for sshfs mounts: rotate through a list of candidate hosts, picking the first one that accepts a login.
 
-`sshfs-revolver` manages an [`sshfs`](https://github.com/libfuse/sshfs) mount
+`sshfs-revolver` manages [`sshfs`](https://github.com/libfuse/sshfs) mounts
 via systemd, handling startup, host probing, automatic failover when the
 selected host stops responding, and unmount cleanup. Designed for setups
 (such as HPC front-end clusters) where several interchangeable hosts back
 the same remote filesystem and any one of them may be down at any time.
 
-A long-running unit keeps `sshfs -f` alive against the currently selected
-host. A separate timer probes the mount every 30 seconds with a bounded
-`stat -f` call. If the mount is unresponsive, the unit is restarted and the
-wrapper script picks a different host on the way back up: the previous host
-is remembered in a runtime state file and demoted to the back of the probe
-order, so a host that accepts connections but cannot sustain a mount does
-not get re-selected in a loop.
+Any number of mounts can run side by side as named instances of a
+templated unit. Each instance has its own host list, remote user, key,
+options, and failover state, so different mounts can target entirely
+unrelated systems.
+
+Per instance, a long-running unit keeps `sshfs -f` alive against the
+currently selected host. A separate timer probes the mount every 30
+seconds with a bounded `stat -f` call. If the mount is unresponsive, the
+unit is restarted and the wrapper script picks a different host on the way
+back up: the previous host is remembered in a runtime state file and
+demoted to the back of the probe order, so a host that accepts connections
+but cannot sustain a mount does not get re-selected in a loop.
 
 ## Installation
 
@@ -38,8 +43,11 @@ $ ./install.sh
 
 ### Non-interactive
 
+Run once per mount; `--name` identifies the instance:
+
 ```
 $ ./install.sh \
+    --name work \
     --remote-user dennis \
     --remote-hosts "front01.example.org front02.example.org front03.example.org" \
     --remote-path /home/dennis \
@@ -47,9 +55,22 @@ $ ./install.sh \
     --identity-file /home/dennis/.ssh/id_ed25519
 ```
 
+A second instance may use a different remote user, key, and host list:
+
+```
+$ ./install.sh \
+    --name archive \
+    --remote-user dl7xb \
+    --remote-hosts "store01.example.org store02.example.org" \
+    --remote-path /archive/dl7xb \
+    --mountpoint /home/dennis/archive \
+    --identity-file /home/dennis/.ssh/id_ed25519_archive
+```
+
 Flags:
 
 ```
+--name NAME             Instance name (default: default)
 --remote-user USER      SSH username on the remote host
 --remote-hosts HOSTS    Space-separated list of candidate hosts (failover order)
 --remote-path PATH      Absolute remote path to mount
@@ -62,22 +83,26 @@ Flags:
                         StrictHostKeyChecking=accept-new)
 --probe-timeout SECS    ssh probe ConnectTimeout in seconds (default: 3)
 --no-linger             Do not enable systemd lingering (boot persistence skipped)
---uninstall             Stop, disable, and remove the installed services
---dry-run               Print rendered unit files without installing
+--uninstall             Remove one instance (with --name) or everything
+--dry-run               Print rendered unit and config files without installing
 --help                  Show help
 ```
 
-The installer copies wrapper scripts to `~/.local/bin`, renders unit files
-into `~/.config/systemd/user`, enables and starts the units, and (unless
-`--no-linger` is set) runs `sudo loginctl enable-linger $USER` so the mount
-comes back up at boot without an interactive login.
+The installer copies wrapper scripts to `~/.local/bin`, renders the unit
+templates into `~/.config/systemd/user`, writes the instance configuration
+to `~/.config/sshfs-revolver/NAME.env`, enables and starts the instance,
+and (unless `--no-linger` is set) runs `sudo loginctl enable-linger $USER`
+so mounts come back up at boot without an interactive login. The unit
+templates and wrapper scripts are shared; reinstalling for a new instance
+only adds an environment file and enables another pair of unit instances.
 
 ## Dry run
 
-Print the rendered unit files to stdout instead of installing:
+Print the rendered unit and config files to stdout instead of installing:
 
 ```
 $ ./install.sh \
+    --name work \
     --remote-user dennis \
     --remote-hosts "front01 front02" \
     --remote-path /home/dennis \
@@ -88,43 +113,53 @@ $ ./install.sh \
 
 ## Uninstall
 
+Remove a single instance (shared units and scripts are kept):
+
+```
+$ ./install.sh --uninstall --name work
+```
+
+Remove everything: every instance found in `~/.config/sshfs-revolver/`,
+the unit templates, legacy pre-templating units, and the wrapper scripts:
+
 ```
 $ ./install.sh --uninstall
 ```
 
-Stops, disables, and removes all unit files and wrapper scripts, then
-reloads the user systemd daemon. Lingering is left enabled (other services
-may rely on it) and can be reverted manually with
-`sudo loginctl disable-linger $USER` if desired.
+Lingering is left enabled (other services may rely on it) and can be
+reverted manually with `sudo loginctl disable-linger $USER` if desired.
 
 ## How it works
 
-Two systemd user units, plus one timer:
+Two templated systemd user units, plus a templated timer; the instance
+name (the part after `@`) selects the configuration file
+`~/.config/sshfs-revolver/NAME.env`:
 
-- `sshfs-revolver.service` runs the wrapper `sshfs-revolver-mount` in the
-  foreground. The wrapper probes each host in `REMOTE_HOSTS` with an
-  authenticated non-interactive ssh login (`BatchMode`, `ConnectTimeout`
-  set to `PROBE_TIMEOUT`, additionally bounded by an outer `timeout` so a
-  hung sshd cannot stall the probe), then execs `sshfs -f` against the
-  first host that accepts the login. A host that accepts TCP but has a
-  wedged or rejecting sshd is skipped. `Restart=always` brings the service
-  back if `sshfs` exits, with backoff up to 60 seconds while every host is
-  down.
+- `sshfs-revolver@NAME.service` runs the wrapper `sshfs-revolver-mount`
+  in the foreground. The wrapper probes each host in `REMOTE_HOSTS` with
+  an authenticated non-interactive ssh login (`BatchMode`,
+  `ConnectTimeout` set to `PROBE_TIMEOUT`, additionally bounded by an
+  outer `timeout` so a hung sshd cannot stall the probe), then execs
+  `sshfs -f` against the first host that accepts the login. A host that
+  accepts TCP but has a wedged or rejecting sshd is skipped.
+  `Restart=always` brings the service back if `sshfs` exits, with backoff
+  up to 60 seconds while every host is down.
 - On each start the wrapper records the selected host in
-  `$XDG_RUNTIME_DIR/sshfs-revolver-$USER.last-host` and demotes the
-  previously recorded host to the back of the probe order. Restarts almost
-  always mean the previous host failed, so a host that passes the probe
-  but cannot sustain a mount is not re-selected in a loop. The state file
-  lives in the runtime directory, so the configured failover order is
-  restored at reboot.
-- `sshfs-revolver-reconnect.timer` fires every 30 seconds.
-- `sshfs-revolver-reconnect.service` is a oneshot whose `ExecCondition`
-  runs `sshfs-revolver-check`. The check returns success only when the
-  mount is unhealthy (not mounted, or `stat -f` does not return within
-  five seconds; statfs is used because plain `stat` can be answered from
-  the kernel attribute cache). On unhealthy, `ExecStart` runs
-  `systemctl --user restart sshfs-revolver.service`, which causes the
-  wrapper to lazy-unmount and re-probe the host list.
+  `$XDG_RUNTIME_DIR/sshfs-revolver-$USER-NAME.last-host` and demotes the
+  previously recorded host to the back of the probe order. Restarts
+  almost always mean the previous host failed, so a host that passes the
+  probe but cannot sustain a mount is not re-selected in a loop. The
+  state file is per instance and lives in the runtime directory, so the
+  configured failover order is restored at reboot.
+- `sshfs-revolver-reconnect@NAME.timer` fires every 30 seconds and
+  activates the matching check instance.
+- `sshfs-revolver-reconnect@NAME.service` is a oneshot whose
+  `ExecCondition` runs `sshfs-revolver-check` against the instance's
+  mountpoint. The check returns success only when the mount is unhealthy
+  (not mounted, or `stat -f` does not return within five seconds; statfs
+  is used because plain `stat` can be answered from the kernel attribute
+  cache). On unhealthy, `ExecStart` restarts `sshfs-revolver@NAME`,
+  which causes the wrapper to lazy-unmount and re-probe the host list.
 
 This separation means transient connection drops on a healthy host are
 absorbed by the sshfs `reconnect` option without service restart, while a
@@ -141,21 +176,22 @@ rejected.
 ## Structure
 
 - `bin/` -- wrapper scripts (`sshfs-revolver-mount`, `sshfs-revolver-check`)
-- `user/` -- systemd user unit templates with placeholders that the
-  installer replaces at install time
+- `user/` -- templated systemd user units; the installer substitutes
+  binary paths at install time, and per-instance configuration is read
+  from `~/.config/sshfs-revolver/NAME.env` via `EnvironmentFile`
 
 ## Status and logs
 
 ```
-$ systemctl --user status sshfs-revolver.service
+$ systemctl --user status sshfs-revolver@work.service
 $ systemctl --user list-timers
-$ journalctl --user-unit sshfs-revolver -f
-$ journalctl --user-unit sshfs-revolver-reconnect -f
+$ journalctl --user-unit sshfs-revolver@work -f
+$ journalctl --user-unit sshfs-revolver-reconnect@work -f
 ```
 
 To force a re-probe (useful when the current host is degraded but not yet
 hung enough to fail the health check):
 
 ```
-$ systemctl --user restart sshfs-revolver.service
+$ systemctl --user restart sshfs-revolver@work.service
 ```

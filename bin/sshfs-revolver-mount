@@ -29,6 +29,9 @@
 #   PROBE_TIMEOUT   ssh ConnectTimeout per probe in seconds (default: 3);
 #                   the whole probe is additionally bounded by
 #                   PROBE_TIMEOUT + PROBE_GRACE_SECONDS
+#   INSTANCE_NAME   Instance name set by the templated unit; keys the
+#                   rotation state file so concurrent instances do not
+#                   share rotation state (default: default)
 #
 # Requires: bash >= 4.4, ssh, sshfs, fusermount, timeout
 #
@@ -156,12 +159,13 @@ clear_stale_mount() {
   fusermount -uz "${mountpoint}" 2>/dev/null || true
 }
 
-# Returns the path of the state file recording the last selected host.
-# Lives under XDG_RUNTIME_DIR so it is wiped at logout/boot, resetting
-# the rotation to the configured failover order.
+# Returns the path of the state file recording the last selected host,
+# keyed by instance so concurrent mounts rotate independently. Lives
+# under XDG_RUNTIME_DIR so it is wiped at logout/boot, resetting the
+# rotation to the configured failover order.
 #
 # Arguments:
-#   None
+#   None (reads INSTANCE_NAME from the environment)
 #
 # Returns:
 #   State file path on stdout
@@ -169,7 +173,9 @@ clear_stale_mount() {
 # Exit codes:
 #   0 - Always succeeds
 state_file_path() {
-  echo "${XDG_RUNTIME_DIR:-/tmp}/sshfs-revolver-${USER:-$(id -un)}.last-host"
+  local instance="${INSTANCE_NAME:-default}"
+
+  echo "${XDG_RUNTIME_DIR:-/tmp}/sshfs-revolver-${USER:-$(id -un)}-${instance}.last-host"
 }
 
 # Reads the last selected host from the state file, if any.
