@@ -388,8 +388,10 @@ main() {
   done
 
   validate_identity_file "${IDENTITY_FILE}"
-  ensure_mountpoint_directory "${MOUNTPOINT}"
+  # Clear first. A dead FUSE mount fails the -d test and mkdir, which would
+  # exit before the stale mount is ever removed.
   clear_stale_mount "${MOUNTPOINT}"
+  ensure_mountpoint_directory "${MOUNTPOINT}"
 
   local state_file last_host ordered_hosts
   state_file="$(state_file_path)"
